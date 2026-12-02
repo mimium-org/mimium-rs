@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased
+## v4.1.2
 
 ### Fixed bugs
 
