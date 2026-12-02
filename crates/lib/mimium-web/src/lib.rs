@@ -98,24 +98,26 @@ impl Context {
         let (ichannels, ochannels) = iochannels.map_or((0, 0), |io| (io.input, io.output));
         self.config.input_channels = ichannels;
         self.config.output_channels = ochannels;
-        let out_ch = self.config.output_channels;
-        let mut out_buf = vec![0.0; (out_ch * self.config.buffer_size) as usize];
         self.processor = Some(Box::new(move |_input, output: Output| -> u64 {
+            // Hot-swap with state migration (see `vm::Machine::new_resume`).
             if let Ok(prog) = receiver.try_recv()
                 && let Some(vmdata) = driver.vmdata.as_mut()
             {
                 vmdata.resume_with_program(ProgramPayload::VmProgram(prog));
             }
             driver.play();
-            driver
-                .get_generated_samples()
-                .iter()
-                .map(|f| *f as f32)
-                .enumerate()
-                .for_each(|(i, f)| {
-                    out_buf[i] = f;
-                });
-            output.copy_from_slice(&out_buf);
+            // The output channel count may change after a hot-swap, so the host buffer
+            // can temporarily differ in length from the generated samples.
+            let generated = driver.get_generated_samples();
+            output
+                .iter_mut()
+                .zip(
+                    generated
+                        .iter()
+                        .map(|f| *f as f32)
+                        .chain(std::iter::repeat(0.0)),
+                )
+                .for_each(|(dst, src)| *dst = src);
             0
         }));
         self.swap_channel = Some(sender);
@@ -368,5 +370,49 @@ fn dsp(){
         let input = vec![];
         ctx.process(input.as_slice(), output.as_mut_slice());
         assert_eq!(output[0], 12.0);
+    }
+
+    #[wasm_bindgen_test]
+    fn test_recompile_preserves_state() {
+        let config = Config {
+            sample_rate: 48_000.0,
+            input_channels: 0,
+            output_channels: 0,
+            buffer_size: 1,
+        };
+        let mut ctx = Context::new(config);
+        ctx.compile_inner("fn dsp(){ self + 1.0 }".to_string())
+            .expect("compile should succeed");
+        let input = vec![];
+        let mut output = vec![0.0f32; 1];
+        (0..3).for_each(|_| {
+            ctx.process(input.as_slice(), output.as_mut_slice());
+        });
+        assert_eq!(output[0], 3.0);
+
+        ctx.recompile_inner("fn dsp(){ self + 10.0 }".to_string())
+            .expect("recompile should succeed");
+        ctx.process(input.as_slice(), output.as_mut_slice());
+        assert_eq!(output[0], 13.0, "state should be carried over by hot-swap");
+    }
+
+    #[wasm_bindgen_test]
+    fn test_recompile_with_channel_change() {
+        let config = Config {
+            sample_rate: 48_000.0,
+            input_channels: 0,
+            output_channels: 0,
+            buffer_size: 2,
+        };
+        let mut ctx = Context::new(config);
+        ctx.compile_inner("fn dsp(){ 1.0 }".to_string())
+            .expect("compile should succeed");
+        ctx.recompile_inner("fn dsp(){ (2.0, 3.0) }".to_string())
+            .expect("recompile should succeed");
+        assert_eq!(ctx.get_output_channels(), 2);
+        let input = vec![];
+        let mut output = vec![0.0f32; 4];
+        ctx.process(input.as_slice(), output.as_mut_slice());
+        assert_eq!(output, vec![2.0, 3.0, 2.0, 3.0]);
     }
 }
