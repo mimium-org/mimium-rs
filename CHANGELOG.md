@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v4.1.3
+
+### Fixed bugs
+
+- mimium-web: hot-swapping a program (`recompile`) that changes the number of output channels no longer panics on the audio thread. Combined with `updateMimiumAudioWorklet` in mimium-webaudio, code updates on the Web now keep internal states via the state-tree diff, as on the native backend.
+
 ## v4.1.2
 
 ### Fixed bugs
