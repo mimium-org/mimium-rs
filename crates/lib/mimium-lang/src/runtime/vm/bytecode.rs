@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{interner::TypeNodeId, types::TypeSize, utils::half_float::HFloat};
 
 pub type Reg = u16; // register position
@@ -9,7 +11,7 @@ pub type TypeTableIndex = u8;
 //24bit unsigned integer for shiftsate
 pub type StateOffset = intx::U24;
 /// Instructions for bytecode. Currently, each instructon has the 64 bit size(Tag, up to 3 bytes arguments.)
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Instruction {
     /// Move Single Value, Destination, Source
     Move(Reg, Reg),
@@ -83,8 +85,8 @@ pub enum Instruction {
     /// Call internal state over time, destination,source
     GetState(Reg, TypeSize),
     SetState(Reg, TypeSize),
-    PushStatePos(StateOffset),
-    PopStatePos(StateOffset),
+    PushStatePos(#[serde(with = "super::program_codec::state_offset")] StateOffset),
+    PopStatePos(#[serde(with = "super::program_codec::state_offset")] StateOffset),
 
     /// Return from current function without return value.
     Return0,

@@ -275,7 +275,7 @@ pub enum UpIndex {
     Upvalue(usize), // index of upvalues in upper functions
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OpenUpValue {
     pub pos: usize,
     pub size: TypeSize,
