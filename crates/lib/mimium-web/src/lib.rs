@@ -226,39 +226,35 @@ impl Context {
             .map_err(|e| JsValue::from_str(&e))
     }
 
-    fn recompile_inner(&mut self, src: String) -> Result<(), JsValue> {
+    /// Compile the source without touching the running program.
+    fn compile_to_program(&self, src: &str) -> Result<vm::Program, JsValue> {
         let mut ctx = get_default_context();
-        let effective_sample_rate = if self.config.sample_rate > 0.0 {
-            self.config.sample_rate as u32
-        } else {
-            48_000
-        };
-        let mut driver = LocalBufferDriver::new(self.config.buffer_size as usize);
-        driver.set_sample_rate(mimium_audiodriver::driver::SampleRate::from(
-            effective_sample_rate,
-        ));
-        ctx.add_plugin(driver.get_as_plugin());
-        let prepare_result = ctx.prepare_machine(src.as_str());
-        if let Err(e) = prepare_result {
-            report(&src, PathBuf::from("/"), &e);
-            let message = dump_to_string(&e);
-            let message = if message.is_empty() {
-                "Compilation failed".to_string()
-            } else {
-                message
-            };
-            return Err(JsValue::from_str(&message));
-        }
-
-        ctx.run_main();
+        // Only declares the driver functions. They are linked to the running driver on swap.
+        ctx.add_plugin(LocalBufferDriver::new(0).get_as_plugin());
+        ctx.prepare_compiler();
         let prog = ctx
-            .take_vm()
-            .ok_or_else(|| JsValue::from_str("Failed to take VM while recompiling"))?
-            .prog;
-        self.config.input_channels = prog.iochannels.map_or(0, |io| io.input);
-        self.config.output_channels = prog.iochannels.map_or(0, |io| io.output);
+            .get_compiler()
+            .ok_or_else(|| JsValue::from_str("Failed to initialize compiler context"))?
+            .emit_bytecode(src)
+            .map_err(|e| {
+                report(src, PathBuf::from("/"), &e);
+                let message = dump_to_string(&e);
+                JsValue::from_str(if message.is_empty() {
+                    "Compilation failed"
+                } else {
+                    &message
+                })
+            })?;
+        if prog.dsp_index.is_none() {
+            return Err(JsValue::from_str("dsp function not found"));
+        }
+        Ok(prog)
+    }
+
+    fn send_program(&mut self, prog: vm::Program) -> Result<(), JsValue> {
+        let iochannels = prog.iochannels;
         self.swap_channel
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| {
                 JsValue::from_str("Compiler context is not initialized. Call compile() first.")
             })?
@@ -266,7 +262,33 @@ impl Context {
             .map_err(|e| {
                 JsValue::from_str(&format!("Failed to send program to audio thread: {e}"))
             })?;
+        self.config.input_channels = iochannels.map_or(0, |io| io.input);
+        self.config.output_channels = iochannels.map_or(0, |io| io.output);
         Ok(())
+    }
+
+    fn recompile_inner(&mut self, src: String) -> Result<(), JsValue> {
+        let prog = self.compile_to_program(&src)?;
+        self.send_program(prog)
+    }
+
+    /// Compile the source into bytes for [`Context::swap_program`].
+    ///
+    /// Call this outside of the audio thread. It does not access the network, so
+    /// dependencies must be in the virtual file cache.
+    #[wasm_bindgen]
+    pub fn compile_program(&self, src: String) -> Result<Vec<u8>, JsValue> {
+        self.compile_to_program(&src)?
+            .to_bytes()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Replace the running program with one made by [`Context::compile_program`],
+    /// possibly in another WebAssembly instance, while keeping internal states.
+    #[wasm_bindgen]
+    pub fn swap_program(&mut self, program: &[u8]) -> Result<(), JsValue> {
+        let prog = vm::Program::from_bytes(program).map_err(|e| JsValue::from_str(&e))?;
+        self.send_program(prog)
     }
 
     #[wasm_bindgen]
@@ -394,6 +416,30 @@ fn dsp(){
             .expect("recompile should succeed");
         ctx.process(input.as_slice(), output.as_mut_slice());
         assert_eq!(output[0], 13.0, "state should be carried over by hot-swap");
+    }
+
+    #[wasm_bindgen_test]
+    fn test_swap_precompiled_program() {
+        let config = || Config {
+            sample_rate: 48_000.0,
+            input_channels: 0,
+            output_channels: 0,
+            buffer_size: 1,
+        };
+        let mut ctx = Context::new(config());
+        ctx.compile_inner("fn dsp(){ self + 1.0 }".to_string())
+            .expect("compile should succeed");
+        let mut output = vec![0.0f32; 1];
+        ctx.process(&[], output.as_mut_slice());
+
+        let compiler = Context::new(config());
+        let program = compiler
+            .compile_program("fn dsp(){ self + 10.0 }".to_string())
+            .expect("compile should succeed");
+        ctx.swap_program(&program).expect("swap should succeed");
+        ctx.process(&[], output.as_mut_slice());
+        assert_eq!(output[0], 11.0);
+        assert!(compiler.compile_program("let x = 1.0".to_string()).is_err());
     }
 
     #[wasm_bindgen_test]

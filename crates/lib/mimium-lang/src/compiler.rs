@@ -142,7 +142,7 @@ pub struct Context {
 // Compiler implements Send because MacroFunction may modify system plugins but it will never conflict with VM execution
 unsafe impl Send for Context {}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct IoChannelInfo {
     pub input: u32,
     pub output: u32,
