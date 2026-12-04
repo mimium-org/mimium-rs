@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v4.1.4
+
+### Improved experience
+
+- mimium-web: compilation for hot swapping is now done in main-thread, not on audio thread to prevent timeout.
+
 ## v4.1.3
 
 ### Fixed bugs
