@@ -37,6 +37,17 @@ impl TryFrom<f64> for HFloat {
     }
 }
 
+impl serde::Serialize for HFloat {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u16(self.0.to_bits())
+    }
+}
+impl<'de> serde::Deserialize<'de> for HFloat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        <u16 as serde::Deserialize>::deserialize(d).map(|bits| Self(f16::from_bits(bits)))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

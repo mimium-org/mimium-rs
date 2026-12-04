@@ -5,6 +5,7 @@ pub mod bytecode;
 pub mod heap;
 mod primitives;
 pub mod program;
+mod program_codec;
 mod ringbuffer;
 pub use bytecode::*;
 use ringbuffer::Ringbuffer;

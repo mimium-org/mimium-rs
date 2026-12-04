@@ -5,6 +5,7 @@ use crate::compiler::IoChannelInfo;
 use crate::interner::TypeNodeId;
 use crate::mir;
 pub use mir::OpenUpValue;
+use serde::{Deserialize, Serialize};
 use state_tree::tree::StateTreeSkeleton;
 
 /// Function prototype definition in the bytecode program.
@@ -12,7 +13,7 @@ use state_tree::tree::StateTreeSkeleton;
 /// Jump table for switch/match expressions.
 /// Uses a dense array for O(1) lookup when case values are within range.
 /// The last element of `offsets` is the default offset for out-of-range values.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct JumpTable {
     /// Minimum case value (used to calculate array index: index = value - min)
     pub min: i64,
@@ -21,7 +22,7 @@ pub struct JumpTable {
     pub offsets: Vec<i16>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuncProto {
     pub nparam: usize,
     pub nret: usize,
@@ -32,6 +33,7 @@ pub struct FuncProto {
     /// Jump tables for switch/match expressions.
     pub jump_tables: Vec<JumpTable>,
     /// StateTree skeleton information inherited from MIR for this function's state layout
+    #[serde(with = "super::program_codec::skeleton")]
     pub state_skeleton: StateTreeSkeleton<mir::StateType>,
 }
 
@@ -66,12 +68,13 @@ impl FuncProto {
         }) as _
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordSize(pub u64);
 /// Complete bytecode programs.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub global_fn_table: Vec<(String, FuncProto)>,
+    #[serde(with = "super::program_codec::named_types")]
     pub ext_fun_table: Vec<(String, TypeNodeId)>,
     pub global_vals: Vec<WordSize>,
     pub strings: Vec<String>,
@@ -81,6 +84,7 @@ pub struct Program {
     pub dsp_index: Option<usize>,
     /// Type table for CloneUserSum instruction.
     /// Maps u8 index to TypeNodeId to keep instruction size within 64 bits.
+    #[serde(with = "super::program_codec::types")]
     pub type_table: Vec<TypeNodeId>,
 }
 impl Program {
