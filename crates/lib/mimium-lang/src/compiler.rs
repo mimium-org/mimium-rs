@@ -172,23 +172,26 @@ impl Context {
     }
     pub fn emit_mir(&self, src: &str) -> Result<Mir, Vec<Box<dyn ReportableError>>> {
         let path = self.file_path.clone();
-        let (ast, module_info, mut parse_errs) = parser::parse_to_expr(src, path);
+        let (ast, module_info, parse_errs) = parser::parse_to_expr(src, path);
+        if !parse_errs.is_empty() {
+            // The AST is incomplete, so stop after type checking, which is only
+            // done to report type errors together with the parse errors.
+            let type_errs = mirgen::check_with_module_info(
+                ast,
+                self.get_ext_typeinfos().as_slice(),
+                self.file_path.clone(),
+                module_info,
+            );
+            return Err(parse_errs.into_iter().chain(type_errs).collect());
+        }
         // let ast = parser::add_global_context(ast, self.file_path.unwrap_or_default());
-        let mir = mirgen::compile_with_module_info(
+        mirgen::compile_with_module_info(
             ast,
             self.get_ext_typeinfos().as_slice(),
             &self.macros,
             self.file_path.clone(),
             module_info,
-        );
-        if parse_errs.is_empty() {
-            mir
-        } else {
-            let _ = mir.map_err(|mut e| {
-                parse_errs.append(&mut e);
-            });
-            Err(parse_errs)
-        }
+        )
     }
     pub fn emit_bytecode(&self, src: &str) -> Result<vm::Program, Vec<Box<dyn ReportableError>>> {
         let mir = self.emit_mir(src)?;

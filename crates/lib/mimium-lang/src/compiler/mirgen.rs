@@ -4281,10 +4281,58 @@ pub fn typecheck_with_module_info(
     (expr, infer_ctx, errors)
 }
 
+/// Wrap the AST in a bracket when it contains staging constructs (Bracket,
+/// Escape, MacroExpand). Plain programs are returned as they are and go
+/// straight through the normal MIR pipeline.
+fn wrap_if_staged(root_expr_id: ExprNodeId) -> ExprNodeId {
+    if root_expr_id.has_staging_constructs() {
+        root_expr_id.wrap_to_staged_expr()
+    } else {
+        root_expr_id
+    }
+}
+
+/// Report every [`Expr::Error`] left in the AST. Such a node has no meaning at
+/// runtime, so code generation must not start while any of them remains.
+fn check_error_nodes(expr: ExprNodeId) -> Result<(), Vec<Box<dyn ReportableError>>> {
+    let errors = expr
+        .collect_error_nodes()
+        .into_iter()
+        .map(|e| -> Box<dyn ReportableError> {
+            Box::new(crate::utils::error::SimpleError {
+                message: "Invalid or incomplete expression".to_string(),
+                span: e.to_location(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Type check the AST without generating MIR and return the errors found.
+/// Unlike [`compile_with_module_info`], this accepts an AST with error nodes.
+pub fn check_with_module_info(
+    root_expr_id: ExprNodeId,
+    builtin_types: &[(Symbol, TypeNodeId)],
+    file_path: Option<PathBuf>,
+    module_info: crate::ast::program::ModuleInfo,
+) -> Vec<Box<dyn ReportableError>> {
+    let (_, _, errors) = typecheck_with_module_info(
+        wrap_if_staged(root_expr_id),
+        builtin_types,
+        file_path,
+        module_info,
+    );
+    errors
+}
+
 /// Generate MIR from AST.
 /// The input ast (`root_expr_id`) should contain global context. (See [[parser::add_global_context]].)
 /// MIR generator itself does not emit any error, the any compile errors are analyzed before generating MIR, mostly in type checker.
-/// Note that the AST may contain partial error nodes, to do type check and report them as possible.
+/// Error nodes in the AST are reported as errors after the type check, before generating MIR.
 pub fn compile(
     root_expr_id: ExprNodeId,
     builtin_types: &[(Symbol, TypeNodeId)],
@@ -4308,15 +4356,7 @@ pub fn compile_with_module_info(
     file_path: Option<PathBuf>,
     module_info: crate::ast::program::ModuleInfo,
 ) -> Result<Mir, Vec<Box<dyn ReportableError>>> {
-    // Only wrap non-staging programs in a Bracket when the AST actually
-    // contains staging constructs (Bracket, Escape, MacroExpand).  Plain
-    // programs go straight through the normal MIR pipeline.
-    let needs_staging = root_expr_id.has_staging_constructs();
-    let expr = if needs_staging {
-        root_expr_id.wrap_to_staged_expr()
-    } else {
-        root_expr_id
-    };
+    let expr = wrap_if_staged(root_expr_id);
     // Clone module_info before it is consumed by type checking so that the
     // stage-0 compiler can reuse it for type alias resolution.
     let module_info_for_stage0 = module_info.clone();
@@ -4325,6 +4365,7 @@ pub fn compile_with_module_info(
     let (expr, mut infer_ctx, errors) =
         typecheck_with_module_info(expr, builtin_types, file_path.clone(), module_info);
     if errors.is_empty() {
+        check_error_nodes(expr)?;
         let top_type = infer_ctx.infer_type(expr).unwrap();
 
         // ---------- Two-pass compilation via translate_staging ----------
@@ -4353,6 +4394,8 @@ pub fn compile_with_module_info(
                 "ast after stage-0 execution: {:?}",
                 stage1_ast.to_expr().simple_print()
             );
+            // Macros can also generate error nodes.
+            check_error_nodes(stage1_ast)?;
             stage1_ast
         } else {
             // No staging — the expression is already pure stage-1 code.
