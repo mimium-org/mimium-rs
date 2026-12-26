@@ -283,6 +283,23 @@ fn parameter_pack_record_fail2() {
     let res = run_error_test("parameter_pack_record_fail2.mmm", false);
     assert_eq!(res.len(), 1);
 }
+#[test]
+fn all_defaults_call_missing_fail() {
+    let res = run_error_test("all_defaults_call_missing_fail.mmm", false);
+    assert!(!res.is_empty());
+}
+#[test]
+fn omitted_default_args_fail() {
+    let sole_param = run_error_test("omitted_default_arg_fail.mmm", false);
+    assert!(!sole_param.is_empty());
+    let all_params = run_error_test("omitted_default_args_fail.mmm", false);
+    assert!(!all_params.is_empty());
+}
+#[test]
+fn incomplete_record_missing_field_fail() {
+    let res = run_error_test("incomplete_record_missing_field_fail.mmm", false);
+    assert_eq!(res.len(), 1);
+}
 
 #[test]
 fn record_field_not_exist_fail() {

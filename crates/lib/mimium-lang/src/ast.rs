@@ -41,6 +41,15 @@ pub enum Literal {
 }
 
 impl Expr {
+    /// Whether the arguments of a call are `{..}`, which leaves out all parameters.
+    /// `f()` does not: leaving out parameters is always written with a record.
+    pub fn is_all_defaults_args(args: &[ExprNodeId]) -> bool {
+        matches!(
+            args,
+            [arg] if matches!(arg.to_expr(), Expr::ImcompleteRecord(fields) if fields.is_empty())
+        )
+    }
+
     fn into_id_inner(self, loc: Option<Location>) -> ExprNodeId {
         let loc = loc.unwrap_or_default();
         with_session_globals(|session_globals| session_globals.store_expr_with_location(self, loc))
