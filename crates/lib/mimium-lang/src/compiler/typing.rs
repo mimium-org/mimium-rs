@@ -2490,6 +2490,9 @@ impl InferContext {
                             self.unwrap_result(self.lookup(name, loc).map_err(|e| vec![e]));
                         let e_t = self.infer_type_unwrapping(*expr);
                         let _rel = self.unify_types(assignee_t, e_t)?;
+                        // Record the type of the assignee node: MIR generation needs it to
+                        // convert the assigned value after the local scope is gone.
+                        let _ = self.infer_type(*assignee);
                         Ok(unit!())
                     }
                     Expr::FieldAccess(record, field_name) => {

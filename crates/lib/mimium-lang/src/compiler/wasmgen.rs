@@ -459,7 +459,7 @@ impl WasmGenerator {
             {
                 *reg_type
             } else {
-                self.infer_value_type(&inputs.0)
+                self.infer_scalar_type(&inputs.0)
             }
         })
     }
@@ -476,7 +476,7 @@ impl WasmGenerator {
             } else {
                 inputs
                     .first()
-                    .map(|input| self.infer_value_type(input))
+                    .map(|input| self.infer_scalar_type(input))
                     .unwrap_or(ValType::I64)
             }
         })
@@ -1340,19 +1340,7 @@ impl WasmGenerator {
                         // Find Phi in merge block to determine result type and inputs
                         let phi_info = Self::find_phi_in_block(&blocks[merge_idx]);
 
-                        // Load condition and convert to i32 for WASM if instruction.
-                        // The native VM uses JmpIfNeg which jumps to else when cond <= 0.0,
-                        // so the then-branch is taken when cond > 0.0.
-                        self.emit_value_load(cond, wasm_func);
-                        if self.infer_value_type(cond) == ValType::F64 {
-                            // cond > 0.0 means then-branch (matching VM's JmpIfNeg semantics)
-                            wasm_func.instruction(&W::F64Const(0.0));
-                            wasm_func.instruction(&W::F64Gt);
-                        } else {
-                            // For i64: cond > 0 means then-branch
-                            wasm_func.instruction(&W::I64Const(0));
-                            wasm_func.instruction(&W::I64GtS);
-                        }
+                        self.emit_branch_condition(cond, wasm_func);
 
                         // Determine if block type from Phi presence
                         let phi_result_type = self.phi_result_type_from_phi_info(&phi_info);
@@ -1555,14 +1543,7 @@ impl WasmGenerator {
 
                     let phi_info = Self::find_phi_in_block(&ctx.blocks[merge_idx]);
 
-                    self.emit_value_load(cond, func);
-                    if self.infer_value_type(cond) == ValType::F64 {
-                        func.instruction(&W::F64Const(0.0));
-                        func.instruction(&W::F64Gt);
-                    } else {
-                        func.instruction(&W::I64Const(0));
-                        func.instruction(&W::I64GtS);
-                    }
+                    self.emit_branch_condition(cond, func);
 
                     let inner_phi_type = self.phi_result_type_from_phi_info(&phi_info);
                     let block_type = inner_phi_type
@@ -1648,14 +1629,7 @@ impl WasmGenerator {
 
                     let phi_info = Self::find_phi_in_block(&ctx.blocks[merge_idx]);
 
-                    self.emit_value_load(cond, func);
-                    if self.infer_value_type(cond) == ValType::F64 {
-                        func.instruction(&W::F64Const(0.0));
-                        func.instruction(&W::F64Gt);
-                    } else {
-                        func.instruction(&W::I64Const(0));
-                        func.instruction(&W::I64GtS);
-                    }
+                    self.emit_branch_condition(cond, func);
 
                     let inner_phi_type = self.phi_result_type_from_phi_info(&phi_info);
                     let block_type = inner_phi_type
@@ -1749,10 +1723,10 @@ impl WasmGenerator {
                         .get(reg_idx)
                         .copied()
                         .unwrap_or_else(|| match instr {
-                            I::Phi(v1, _) => self.infer_value_type(v1),
+                            I::Phi(v1, _) => self.infer_scalar_type(v1),
                             I::PhiSwitch(inputs) => inputs
                                 .first()
-                                .map(|input| self.infer_value_type(input))
+                                .map(|input| self.infer_scalar_type(input))
                                 .unwrap_or(ValType::I64),
                             _ => ValType::F64,
                         });
@@ -1767,14 +1741,7 @@ impl WasmGenerator {
 
                 let phi_info = Self::find_phi_in_block(&ctx.blocks[merge_idx]);
 
-                self.emit_value_load(cond, func);
-                if self.infer_value_type(cond) == ValType::F64 {
-                    func.instruction(&W::F64Const(0.0));
-                    func.instruction(&W::F64Gt);
-                } else {
-                    func.instruction(&W::I64Const(0));
-                    func.instruction(&W::I64GtS);
-                }
+                self.emit_branch_condition(cond, func);
 
                 let inner_phi_type = self.phi_result_type_from_phi_info(&phi_info);
                 let block_type = inner_phi_type
@@ -2191,7 +2158,7 @@ impl WasmGenerator {
                             }
                         }
                         // Phi inherits type from its first input
-                        I::Phi(v1, _) => self.infer_value_type(v1),
+                        I::Phi(v1, _) => self.infer_scalar_type(v1),
                         // Type casts
                         I::CastFtoI(_) | I::CastItoB(_) => ValType::I64,
                         I::CastItoF(_) => ValType::F64,
@@ -2223,7 +2190,7 @@ impl WasmGenerator {
                         // PhiSwitch inherits type from its first input
                         I::PhiSwitch(inputs) => inputs
                             .first()
-                            .map(|first| self.infer_value_type(first))
+                            .map(|first| self.infer_scalar_type(first))
                             .unwrap_or(ValType::I64),
                         // Switch does not produce a value
                         I::Switch { .. } => ValType::I64,
@@ -2655,9 +2622,7 @@ impl WasmGenerator {
             // Boolean operations (results are i32 in WASM, extended to i64 for register storage)
             // Operands can be f64 or i64; we check operand type to emit correct comparison.
             I::Eq(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Eq);
                 } else {
@@ -2666,9 +2631,7 @@ impl WasmGenerator {
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Ne(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Ne);
                 } else {
@@ -2677,9 +2640,7 @@ impl WasmGenerator {
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Lt(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Lt);
                 } else {
@@ -2688,9 +2649,7 @@ impl WasmGenerator {
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Le(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Le);
                 } else {
@@ -2699,9 +2658,7 @@ impl WasmGenerator {
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Gt(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Gt);
                 } else {
@@ -2710,9 +2667,7 @@ impl WasmGenerator {
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Ge(a, b) => {
-                let op_type = self.infer_value_type(a);
-                self.emit_value_load_typed(a, op_type, func);
-                self.emit_value_load_typed(b, op_type, func);
+                let op_type = self.emit_comparison_operands(a, b, func);
                 if op_type == ValType::F64 {
                     func.instruction(&W::F64Ge);
                 } else {
@@ -4648,6 +4603,56 @@ impl WasmGenerator {
             | mir::Value::State(_)
             | mir::Value::Global(_)
             | mir::Value::Constructor(_, _, _) => ValType::I64,
+        }
+    }
+
+    /// Infer the type a value has once it is read as a scalar.
+    ///
+    /// `GetElement` registers hold the address of the element, so
+    /// [`Self::infer_value_type`] reports them as `I64`. Consumers that operate on
+    /// the element itself need `F64` for floating-point elements. Other elements
+    /// (handles and nested aggregates) keep their `I64` representation.
+    fn infer_scalar_type(&self, value: &VPtr) -> ValType {
+        match value.as_ref() {
+            mir::Value::Register(reg_idx)
+                if self.getelement_registers.get(reg_idx) == Some(&ValType::F64) =>
+            {
+                ValType::F64
+            }
+            _ => self.infer_value_type(value),
+        }
+    }
+
+    /// Push both operands of a comparison and return the type to compare them in.
+    fn emit_comparison_operands(&mut self, a: &VPtr, b: &VPtr, func: &mut Function) -> ValType {
+        let op_type = if [a, b]
+            .into_iter()
+            .any(|operand| self.infer_scalar_type(operand) == ValType::F64)
+        {
+            ValType::F64
+        } else {
+            ValType::I64
+        };
+        self.emit_value_load_typed(a, op_type, func);
+        self.emit_value_load_typed(b, op_type, func);
+        op_type
+    }
+
+    /// Push the `i32` condition of a WASM `if`.
+    ///
+    /// The native VM uses `JmpIfNeg`, which jumps to the else-branch when
+    /// `cond <= 0.0`, so the then-branch is taken only when `cond > 0`.
+    fn emit_branch_condition(&mut self, cond: &VPtr, func: &mut Function) {
+        use wasm_encoder::Instruction as W;
+
+        let cond_type = self.infer_scalar_type(cond);
+        self.emit_value_load_typed(cond, cond_type, func);
+        if cond_type == ValType::F64 {
+            func.instruction(&W::F64Const(0.0));
+            func.instruction(&W::F64Gt);
+        } else {
+            func.instruction(&W::I64Const(0));
+            func.instruction(&W::I64GtS);
         }
     }
 

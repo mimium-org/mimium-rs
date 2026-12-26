@@ -2590,19 +2590,29 @@ impl Context {
                     }
                 }
 
+                let should_unpack_single_arg = match f_to_call.as_ref() {
+                    Value::Function(_) | Value::ExtFunction(_, _) => true,
+                    Value::Global(v) => {
+                        matches!(v.as_ref(), Value::Function(_) | Value::ExtFunction(_, _))
+                    }
+                    _ => false,
+                };
+                let callee_takes_whole_record = match evaluated_args.as_slice() {
+                    [(_, arg_ty)] => {
+                        matches!(call_arg_ty.to_type(), Type::Record(_))
+                            && matches!(arg_ty.to_type(), Type::Record(_))
+                            && (!should_unpack_single_arg
+                                || self.single_param_takes_record(&f_to_call, call_arg_ty, *arg_ty))
+                    }
+                    _ => false,
+                };
+
                 let atvvec = if args.len() == 1 {
                     let (arg_val, ty) = evaluated_args.first().unwrap().clone();
                     let is_empty_incomplete_record_arg = matches!(
                         args[0].to_expr(),
                         Expr::ImcompleteRecord(fields) if fields.is_empty()
                     );
-                    let should_unpack_single_arg = match f_to_call.as_ref() {
-                        Value::Function(_) | Value::ExtFunction(_, _) => true,
-                        Value::Global(v) => {
-                            matches!(v.as_ref(), Value::Function(_) | Value::ExtFunction(_, _))
-                        }
-                        _ => false,
-                    };
                     let callee_expects_aggregate_fields = match call_arg_ty.to_type() {
                         Type::Tuple(_) => true,
                         Type::Record(fields) => {
@@ -2610,7 +2620,9 @@ impl Context {
                         }
                         _ => false,
                     };
-                    if should_unpack_single_arg
+                    if callee_takes_whole_record {
+                        vec![(self.project_record(arg_val, ty, call_arg_ty), call_arg_ty)]
+                    } else if should_unpack_single_arg
                         && callee_expects_aggregate_fields
                         && ty.to_type().can_be_unpacked()
                     {
@@ -2708,7 +2720,13 @@ impl Context {
 
                 // Coerce arguments based on subtype relationships (union wrapping, int->float, etc.)
                 let raw_atvvec = atvvec.clone();
-                let atvvec = self.coerce_args_for_call(atvvec, call_arg_ty);
+                // `coerce_args_for_call` matches arguments to the fields of a record type one
+                // by one, so it must not see a record that is passed as a single value.
+                let atvvec = if callee_takes_whole_record {
+                    atvvec
+                } else {
+                    self.coerce_args_for_call(atvvec, call_arg_ty)
+                };
 
                 if atvvec.len() == 1 {
                     monomorphized_rt = Self::substitute_failure_type(monomorphized_rt, atvvec[0].1);
@@ -2889,10 +2907,32 @@ impl Context {
                     // ローカル変数の場合、常にAllocaとStoreを使う
                     let ptr = self.push_inst(Instruction::Alloc(t));
                     self.push_inst(Instruction::Store(ptr.clone(), bodyv, t));
-                    self.add_bind_pattern(pat, ptr.clone(), t, false);
+                    let (bind_ptr, bind_ty) = match self.narrower_record_annotation(pat, t) {
+                        Some(annotated_ty) => {
+                            // `ptr` keeps the whole record so that its unselected
+                            // fields are still released at the end of the scope.
+                            let whole = self.push_inst(Instruction::Load(ptr.clone(), t));
+                            let projected = self.project_record(whole, t, annotated_ty);
+                            let bind_ptr = self.push_inst(Instruction::Alloc(annotated_ty));
+                            self.push_inst(Instruction::Store(
+                                bind_ptr.clone(),
+                                projected,
+                                annotated_ty,
+                            ));
+                            (bind_ptr, annotated_ty)
+                        }
+                        None => (ptr.clone(), t),
+                    };
+                    self.add_bind_pattern(pat, bind_ptr, bind_ty, false);
                     Some((ptr, t))
                 } else {
                     // グローバル変数や関数はこれまで通りの扱い
+                    let (bodyv, t) = match self.narrower_record_annotation(pat, t) {
+                        Some(annotated_ty) => {
+                            (self.project_record(bodyv, t, annotated_ty), annotated_ty)
+                        }
+                        None => (bodyv, t),
+                    };
                     self.add_bind_pattern(pat, bodyv, t, is_global);
                     None
                 };
@@ -2946,6 +2986,15 @@ impl Context {
             }
             Expr::Assign(assignee, body) => {
                 let (src, ty, states) = self.eval_expr(*body);
+                let assignee_ty = self.typeenv.infer_type(*assignee).unwrap_or(ty);
+                let (src, ty) = if Self::needs_record_projection(
+                    self.record_layout_type(ty),
+                    self.record_layout_type(assignee_ty),
+                ) {
+                    (self.project_record(src, ty, assignee_ty), assignee_ty)
+                } else {
+                    (src, ty)
+                };
                 self.eval_assign(*assignee, src, ty);
                 (Arc::new(Value::None), unit!(), states)
             }
@@ -3126,6 +3175,8 @@ impl Context {
     /// Handles:
     /// - Union wrapping: wrapping a value into a tagged union (e.g., float -> float | string)
     /// - Primitive coercion: int -> float promotion
+    /// - Record projection: selecting the fields of a narrower record by name
+    ///
     /// Type inference guarantees the coercion is valid.
     fn coerce_value(&mut self, value: VPtr, arg_ty: TypeNodeId, param_ty: TypeNodeId) -> VPtr {
         use crate::types::{PType, Type};
@@ -3166,9 +3217,122 @@ impl Context {
                     _ => value,
                 }
             }
+            Type::Record(_) => self.project_record(value, arg_ty, param_ty),
             // For all other types, type inference guarantees compatibility
             _ => value,
         }
+    }
+
+    /// Resolve aliases and field order so that the type describes the memory layout.
+    fn record_layout_type(&self, ty: TypeNodeId) -> TypeNodeId {
+        self.canonical_record_type_id(self.typeenv.resolve_type_alias(ty))
+    }
+
+    /// Check whether reading a `source` record as `target` requires rebuilding it.
+    ///
+    /// Both types must be in canonical field order. Returns false when `target`
+    /// has a field that `source` lacks, because it cannot be built by projection.
+    fn needs_record_projection(source: TypeNodeId, target: TypeNodeId) -> bool {
+        match (source.to_type(), target.to_type()) {
+            (Type::Record(source_fields), Type::Record(target_fields)) => {
+                let matched = target_fields
+                    .iter()
+                    .map(|target_field| {
+                        source_fields
+                            .iter()
+                            .find(|source_field| source_field.key == target_field.key)
+                            .map(|source_field| (source_field.ty, target_field.ty))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                matched.is_some_and(|pairs| {
+                    source_fields.len() != target_fields.len()
+                        || pairs
+                            .into_iter()
+                            .any(|(source, target)| Self::needs_record_projection(source, target))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Check whether `arg_ty` is passed as the value of the only parameter of `f_val`,
+    /// as opposed to a parameter pack whose fields are named after the parameters.
+    fn single_param_takes_record(
+        &self,
+        f_val: &VPtr,
+        param_ty: TypeNodeId,
+        arg_ty: TypeNodeId,
+    ) -> bool {
+        let (Type::Record(param_fields), Type::Record(arg_fields)) =
+            (param_ty.to_type(), arg_ty.to_type())
+        else {
+            return false;
+        };
+        let has_arg_field = |key: Symbol| arg_fields.iter().any(|field| field.key == key);
+        self.get_function_param_fields(f_val, &[])
+            .is_some_and(|params| {
+                matches!(params.as_slice(), [param] if !has_arg_field(param.key))
+                    && param_fields.iter().all(|field| has_arg_field(field.key))
+            })
+    }
+
+    /// Layout type of a `let` annotation that selects only some fields of `body_ty`.
+    fn narrower_record_annotation(
+        &self,
+        pat: &TypedPattern,
+        body_ty: TypeNodeId,
+    ) -> Option<TypeNodeId> {
+        let annotated_ty = self.record_layout_type(pat.ty);
+        (matches!(pat.pat, Pattern::Single(_))
+            && Self::needs_record_projection(self.record_layout_type(body_ty), annotated_ty))
+        .then_some(annotated_ty)
+    }
+
+    /// Convert a record into a record type that has only a subset of its fields.
+    ///
+    /// Fields are laid out contiguously in key order, so a value of a wider record
+    /// cannot be read through a narrower type without repacking it.
+    fn project_record(
+        &mut self,
+        value: VPtr,
+        source_ty: TypeNodeId,
+        target_ty: TypeNodeId,
+    ) -> VPtr {
+        let source_ty = self.record_layout_type(source_ty);
+        let target_ty = self.record_layout_type(target_ty);
+        if !Self::needs_record_projection(source_ty, target_ty) {
+            return value;
+        }
+        let (Type::Record(source_fields), Type::Record(target_fields)) =
+            (source_ty.to_type(), target_ty.to_type())
+        else {
+            return value;
+        };
+
+        let projected = self.push_inst(Instruction::Alloc(target_ty));
+        target_fields
+            .iter()
+            .enumerate()
+            .for_each(|(target_idx, target_field)| {
+                let (source_idx, source_field) = source_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| field.key == target_field.key)
+                    .expect("needs_record_projection guarantees that the field exists");
+                let field_val = self.push_inst(Instruction::GetElement {
+                    value: value.clone(),
+                    ty: source_ty,
+                    tuple_offset: source_idx as u64,
+                });
+                let field_val = self.coerce_value(field_val, source_field.ty, target_field.ty);
+                let dest = self.push_inst(Instruction::GetElement {
+                    value: projected.clone(),
+                    ty: target_ty,
+                    tuple_offset: target_idx as u64,
+                });
+                self.push_inst(Instruction::Store(dest, field_val, target_field.ty));
+            });
+        self.push_inst(Instruction::Load(projected, target_ty))
     }
 
     /// Coerce function arguments to match expected parameter types.

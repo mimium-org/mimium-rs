@@ -1,0 +1,42 @@
+// @test {"times":1,"stereo":false,"expected":[4095.0],"web":true}
+// A record can be used where only some of its fields are required.
+// Fields must then be selected by name. Every correct case adds its own bit.
+type alias Velocity = {velocity:float}
+
+let gnote = {pitch = 60.0, velocity = 0.5}
+let gnarrow:Velocity = gnote
+let gassigned = {velocity = 0.1}
+gassigned = gnote
+
+fn is_loud(note:Velocity){ note.velocity > 0.7 }
+fn velocity_plus(note:{velocity:float}, x){ note.velocity + x }
+
+fn expect(actual, expected, bit){
+    if (actual == expected) bit else 0.0
+}
+
+fn dsp(){
+    let note = {pitch = 60.0, velocity = 0.5}
+    let nested = {a = note, b = 2.0}
+    let with_function = {f = |x| x + 1.0, z = 3.0}
+
+    let closure = |n| n.velocity > 0.7
+    let nested_closure = |n| n.a.velocity
+    let read_z = |r| r.z
+    let narrow:{velocity:float} = note
+    let assigned = {velocity = 0.1}
+    assigned = note
+
+    expect(is_loud(note), 0.0, 1.0)
+    + expect(note |> is_loud, 0.0, 2.0)
+    + expect(closure(note), 0.0, 4.0)
+    + expect(note |> |n| n.velocity, 0.5, 8.0)
+    + expect(velocity_plus(note, 1.0), 1.5, 16.0)
+    + expect(nested_closure(nested), 0.5, 32.0)
+    + expect(read_z(with_function), 3.0, 64.0)
+    + expect(narrow.velocity, 0.5, 128.0)
+    + expect(assigned.velocity, 0.5, 256.0)
+    + expect(gnarrow.velocity, 0.5, 512.0)
+    + expect(gassigned.velocity, 0.5, 1024.0)
+    + expect(note.pitch, 60.0, 2048.0)
+}
