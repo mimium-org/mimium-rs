@@ -3382,8 +3382,7 @@ fn dsp(){
         use crate::plugin;
         use std::fs;
 
-        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let fixture_root = repo_root.join("tmp/staging_import_record_array_regression");
+        let fixture_root = crate::test_utils::create_test_tmp_dir("staging_import_record_array");
         let fixture_lib_dir = fixture_root.join("lib");
         let fixture_main = fixture_root.join("main.mmm");
         let fixture_module = fixture_lib_dir.join("pattern_like.mmm");
@@ -3484,6 +3483,7 @@ fn dsp(){
             printed.contains("split_head$arity5"),
             "imported staged split_head should specialize for full Event width, got MIR:\n{printed}"
         );
+        fs::remove_dir_all(fixture_root).expect("fixture dir should be removed");
     }
 
     #[test]
