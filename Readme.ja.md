@@ -102,6 +102,8 @@ mimiumを始める最も簡単な方法は [Visual Studio Code 拡張機能](htt
 
 ソースコードは[Mozilla Public License 2.0 (MPL2.0)](LICENSE) のもとでライセンスされています。
 
+リリースのアーカイブに含まれる第三者ソフトウェアのライセンス表示は、同梱の`THIRD_PARTY_LICENSES.txt`にあります。
+
 ## Original Author
 
 Tomoya Matsuura/松浦知也 <https://matsuuratomoya.com/>
