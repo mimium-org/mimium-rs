@@ -1,0 +1,6 @@
+// Using the default values must be written as `f({..})`.
+fn f(a=4, b=5){ a*2 + b }
+
+fn dsp(){
+    f()
+}

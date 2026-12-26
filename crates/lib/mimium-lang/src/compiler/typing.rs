@@ -1,7 +1,7 @@
 use crate::ast::program::TypeAliasMap;
 use crate::ast::{Expr, Literal, RecordField};
 use crate::compiler::{EvalStage, intrinsics};
-use crate::interner::{ExprKey, ExprNodeId, Symbol, ToSymbol, TypeNodeId};
+use crate::interner::{ExprKey, ExprNodeId, Symbol, ToSymbol, TypeKey, TypeNodeId};
 use crate::pattern::{Pattern, TypedId, TypedPattern};
 use crate::types::{IntermediateId, PType, RecordTypeField, Type, TypeSchemeId, TypeVar};
 use crate::utils::metadata::Location;
@@ -624,6 +624,11 @@ pub struct InferContext {
     /// Further accesses may add fields to them, unlike to a known record.
     open_record_vars: BTreeSet<IntermediateId>,
     result_memo: BTreeMap<ExprKey, TypeNodeId>,
+    /// Types of the default values for each binding of a function whose parameters all
+    /// have one. The function type does not tell the types of the default values, and
+    /// for a single parameter not even that the argument may be left out.
+    /// Keyed by the type node of the binding, so that shadowed names are distinct.
+    all_default_types: BTreeMap<TypeKey, Vec<TypeNodeId>>,
     explicit_type_param_scopes: Vec<BTreeMap<Symbol, TypeNodeId>>,
     file_path: PathBuf,
     pub env: Environment<(TypeNodeId, EvalStage)>,
@@ -658,6 +663,7 @@ impl InferContext {
             generalize_map: Default::default(),
             open_record_vars: Default::default(),
             result_memo: Default::default(),
+            all_default_types: Default::default(),
             explicit_type_param_scopes: Default::default(),
             file_path,
             env: Environment::<(TypeNodeId, EvalStage)>::default(),
@@ -2090,6 +2096,70 @@ impl InferContext {
         }
     }
 
+    /// Types of the default values when `body` is a function whose parameters all have one.
+    /// They must be inferred before the function is bound, in the scope of its definition.
+    fn infer_all_default_types(&mut self, body: ExprNodeId) -> Option<Vec<TypeNodeId>> {
+        let Expr::Lambda(params, _, _) = body.to_expr() else {
+            return None;
+        };
+        let defaults = params
+            .iter()
+            .map(|param| param.default_value)
+            .collect::<Option<Vec<_>>>()
+            .filter(|defaults| !defaults.is_empty())?;
+        Some(
+            defaults
+                .into_iter()
+                .map(|default| self.infer_type_unwrapping(default))
+                .collect(),
+        )
+    }
+
+    fn register_all_default_types(&mut self, name: Symbol, default_types: Option<Vec<TypeNodeId>>) {
+        let bound_key = self.env.lookup(&name).map(|(ty, _stage)| ty.0);
+        if let (Some(key), Some(default_types)) = (bound_key, default_types) {
+            self.all_default_types.insert(key, default_types);
+        }
+    }
+
+    /// Infer the call `f({..})` of a function whose parameters all have default values.
+    fn infer_all_defaults_call(
+        &mut self,
+        fun: ExprNodeId,
+        args: &[ExprNodeId],
+    ) -> Result<Option<TypeNodeId>, Vec<Error>> {
+        if !Expr::is_all_defaults_args(args) {
+            return Ok(None);
+        }
+        let Expr::Var(name) = fun.to_expr() else {
+            return Ok(None);
+        };
+        let Some(default_types) = self
+            .env
+            .lookup(&name)
+            .and_then(|(ty, _stage)| self.all_default_types.get(&ty.0).cloned())
+        else {
+            return Ok(None);
+        };
+        let fn_ty = self.infer_type_unwrapping(fun);
+        let Type::Function { arg, ret } = self.peel_to_inner(fn_ty).to_type() else {
+            return Ok(None);
+        };
+        let param_types = match (default_types.as_slice(), self.peel_to_inner(arg).to_type()) {
+            ([_], _) => vec![arg],
+            (_, Type::Record(fields)) => fields.iter().map(|field| field.ty).collect(),
+            _ => return Ok(None),
+        };
+        param_types
+            .into_iter()
+            .zip(default_types)
+            .try_for_each(|(param_ty, default_ty)| {
+                let default_ty = self.instantiate_fresh(default_ty);
+                self.unify_types(param_ty, default_ty).map(|_| ())
+            })?;
+        Ok(Some(ret))
+    }
+
     pub fn lookup(&self, name: Symbol, loc: Location) -> Result<TypeNodeId, Error> {
         use crate::utils::environment::LookupRes;
         let lookup_res = self.env.lookup_cls(&name);
@@ -2485,6 +2555,7 @@ impl InferContext {
                 })
             }
             Expr::Let(tpat, body, then) => {
+                let default_types = self.infer_all_default_types(*body);
                 let bodyt = self.infer_type_levelup(*body);
 
                 let loc_p = tpat.to_loc();
@@ -2505,6 +2576,9 @@ impl InferContext {
                     this.bind_pattern((tpat.clone(), loc_p), (bodyt, loc_b))
                 });
                 let _pat_t = self.unwrap_result(pat_t);
+                if let Pattern::Single(name) = &tpat.pat {
+                    self.register_all_default_types(*name, default_types);
+                }
                 match then {
                     Some(e) => self.infer_type(*e),
                     None => Ok(Type::Primitive(PType::Unit).into_id_with_location(loc)),
@@ -2512,6 +2586,7 @@ impl InferContext {
             }
             Expr::LetRec(id, body, then) => {
                 let body_expr = *body;
+                let default_types = self.infer_all_default_types(body_expr);
                 let mut scoped_types = vec![id.ty];
                 if let Expr::Lambda(params, rtype, _) = body_expr.to_expr() {
                     params
@@ -2533,6 +2608,7 @@ impl InferContext {
                     // Check if public function leaks private type in its declared signature
                     this.check_private_type_leak(id.id, id.ty, loc.clone());
                 });
+                self.register_all_default_types(id.id, default_types);
 
                 match then {
                     Some(e) => self.infer_type(*e),
@@ -2600,6 +2676,12 @@ impl InferContext {
             }
             Expr::Apply(fun, callee) => {
                 let loc_f = fun.to_location();
+
+                if let Some(ret_ty) = self.infer_all_defaults_call(*fun, callee)? {
+                    // MIR generation asks for this type again after the scope is gone.
+                    self.result_memo.insert(e.0, ret_ty);
+                    return Ok(ret_ty);
+                }
 
                 if callee.len() == 2 && self.try_get_tuple_arithmetic_binop_label(*fun).is_some() {
                     let lhs_ty = self.infer_type_unwrapping(callee[0]);
