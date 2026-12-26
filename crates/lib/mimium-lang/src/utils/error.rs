@@ -157,12 +157,12 @@ pub fn dump_to_string(errs: &[Box<dyn ReportableError>]) -> String {
 mod tests {
     use super::*;
     use crate::compiler::parser::{parse_program, parser_errors_to_reportable};
+    use crate::test_utils::create_test_tmp_dir;
     use std::fs;
 
     #[test]
     fn report_handles_labels_in_other_files() {
-        let base_dir = std::env::current_dir().unwrap().join("tmp");
-        fs::create_dir_all(&base_dir).unwrap();
+        let base_dir = create_test_tmp_dir("report_other_files");
 
         let root_path = base_dir.join("report_root.mmm");
         let included_path = base_dir.join("report_included.mmm");
@@ -189,15 +189,13 @@ mod tests {
         assert_eq!(labels[0].0.path, canonical_included_path);
 
         report(root_src, root_path, &errs);
+        fs::remove_dir_all(base_dir).unwrap();
     }
 
     #[test]
     fn report_falls_back_when_label_path_is_empty() {
-        let path = std::env::current_dir()
-            .unwrap()
-            .join("tmp")
-            .join("report_empty_path.mmm");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base_dir = create_test_tmp_dir("report_empty_path");
+        let path = base_dir.join("report_empty_path.mmm");
         let src = "fn dsp(){0.0}\n";
         fs::write(&path, src).unwrap();
 
@@ -207,5 +205,6 @@ mod tests {
         }) as Box<dyn ReportableError>;
 
         report(src, path, &[err]);
+        fs::remove_dir_all(base_dir).unwrap();
     }
 }
