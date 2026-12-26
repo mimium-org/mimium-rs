@@ -2,6 +2,10 @@
 //!
 //! Editors compile while the user is typing, so every prefix of a program has
 //! to produce either a program or a list of errors, but never a panic.
+//!
+//! Native only: `emit_wasm` is not available on wasm32, where panics cannot be
+//! caught either.
+#![cfg(not(target_arch = "wasm32"))]
 
 use mimium_lang::compiler::{Config, Context};
 
