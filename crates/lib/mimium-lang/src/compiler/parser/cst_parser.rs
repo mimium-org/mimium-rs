@@ -86,9 +86,6 @@ pub struct Parser<'a> {
     errors: Vec<ParserError>,
 }
 
-/// Maximum lookahead distance for disambiguation
-const MAX_LOOKAHEAD: usize = 20;
-
 impl<'a> Parser<'a> {
     pub fn new(tokens: Vec<Token>, preparsed: &'a PreParsedTokens) -> Self {
         Self {
@@ -1007,44 +1004,24 @@ impl<'a> Parser<'a> {
 
     /// Parse type expression
     fn parse_type(&mut self) {
-        // Check for function type with parentheses: (T1, T2) -> R or (T) -> R
-        if self.check(TokenKind::ParenBegin) {
-            // Look ahead for Arrow to detect function types
-            // Need to handle both `(T1, T2) -> R` and `(T) -> R`
-            let mut ahead_arrow = None;
-            let mut paren_depth = 0;
-            for i in 1..MAX_LOOKAHEAD {
-                match self.peek_ahead(i) {
-                    Some(TokenKind::ParenBegin) => paren_depth += 1,
-                    Some(TokenKind::ParenEnd) => {
-                        if paren_depth == 0 {
-                            // Found the closing paren of our type expression
-                            // Check if Arrow follows immediately after
-                            if self.peek_ahead(i + 1) == Some(TokenKind::Arrow) {
-                                ahead_arrow = Some(i + 1);
-                            }
-                            break;
-                        } else {
-                            paren_depth -= 1;
-                        }
-                    }
-                    None => break,
-                    _ => continue,
-                }
-            }
-
-            if ahead_arrow.is_some() {
-                // Function type
-                self.emit_node(SyntaxKind::FunctionType, |inner| {
-                    inner.parse_type_tuple_or_paren();
-                    inner.expect(TokenKind::Arrow);
-                    inner.parse_type();
-                });
-                return;
-            }
+        if !self.check(TokenKind::ParenBegin) {
+            self.parse_type_union();
+            return;
         }
 
-        self.parse_type_union();
+        // Whether the parentheses are the parameters of a function type is only known
+        // from the token after the closing paren, so parse them first and wrap afterwards.
+        let marker = self.builder.marker();
+        self.parse_type_tuple_or_paren();
+        if self.check(TokenKind::Arrow) {
+            // Function type: (T1, T2) -> R or (T) -> R
+            self.builder.start_node_at(marker, SyntaxKind::FunctionType);
+            self.expect(TokenKind::Arrow);
+            self.parse_type();
+            self.builder.finish_node();
+        } else {
+            self.parse_type_union_rest(marker);
+        }
     }
 
     /// Parse union type: A | B | C
@@ -1052,7 +1029,11 @@ impl<'a> Parser<'a> {
     fn parse_type_union(&mut self) {
         let marker = self.builder.marker();
         self.parse_type_primary();
+        self.parse_type_union_rest(marker);
+    }
 
+    /// Parse the `| B | C` part of a union type whose first member starts at `marker`.
+    fn parse_type_union_rest(&mut self, marker: Marker) {
         // Only continue parsing union if `|` is followed by a type start token
         if self.check(TokenKind::LambdaArgBeginEnd) && self.is_type_start_after_pipe() {
             // We have a union type, wrap the first type and parse the rest
@@ -1172,57 +1153,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse tuple type or parenthesized type: (T) or (T1, T2)
+    /// Parse unit type, tuple type or parenthesized type: (), (T1, T2) or (T)
     fn parse_type_tuple_or_paren(&mut self) {
-        // Look ahead to determine if it's a tuple
-        let mut paren_depth = 0;
-        let is_tuple = (1..MAX_LOOKAHEAD)
-            .find_map(|i| match self.peek_ahead(i) {
-                Some(TokenKind::ParenBegin) => {
-                    paren_depth += 1;
-                    None
-                }
-                Some(TokenKind::ParenEnd) => {
-                    if paren_depth == 0 {
-                        Some(false)
-                    } else {
-                        paren_depth -= 1;
-                        None
-                    }
-                }
-                Some(TokenKind::Comma) if paren_depth == 0 => Some(true),
-                None => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let marker = self.builder.marker();
+        self.expect(TokenKind::ParenBegin);
 
-        if is_tuple {
-            self.emit_node(SyntaxKind::TupleType, |inner| {
-                inner.expect(TokenKind::ParenBegin);
-                if !inner.check(TokenKind::ParenEnd) {
-                    inner.parse_type();
-                    while inner.check(TokenKind::Comma) {
-                        inner.bump();
-                        if !inner.check(TokenKind::ParenEnd) {
-                            inner.parse_type();
-                        }
-                    }
-                }
-                inner.expect(TokenKind::ParenEnd);
-            });
+        if self.check(TokenKind::ParenEnd) {
+            self.builder.start_node_at(marker, SyntaxKind::UnitType);
+            self.bump();
+            self.builder.finish_node();
+            return;
+        }
+
+        self.parse_type();
+        if self.check(TokenKind::Comma) {
+            self.builder.start_node_at(marker, SyntaxKind::TupleType);
+            self.parse_tuple_rest(Self::parse_type);
+            self.builder.finish_node();
         } else {
-            // Parenthesized type or unit type
-            if self.peek_ahead(1) == Some(TokenKind::ParenEnd) {
-                self.emit_node(SyntaxKind::UnitType, |inner| {
-                    inner.expect(TokenKind::ParenBegin);
-                    inner.expect(TokenKind::ParenEnd);
-                });
-            } else {
-                self.bump(); // (
-                self.parse_type();
-                self.expect(TokenKind::ParenEnd);
+            self.expect(TokenKind::ParenEnd);
+        }
+    }
+
+    /// Parse the remainder of a tuple after its first element: `, b, c)`
+    fn parse_tuple_rest(&mut self, parse_element: fn(&mut Self)) {
+        while self.check(TokenKind::Comma) {
+            self.bump(); // ,
+            if !self.check(TokenKind::ParenEnd) {
+                parse_element(self);
             }
         }
+        self.expect(TokenKind::ParenEnd);
     }
 
     /// Parse record type: {field1: Type1, field2: Type2}
@@ -1302,18 +1263,7 @@ impl<'a> Parser<'a> {
                 self.parse_array_expr();
             }
             Some(TokenKind::ParenBegin) => {
-                // Need lookahead to distinguish tuple from parenthesized expression
-                // Tuple: (a, b) or (a,)
-                // Paren: (a) or (expr)
-                if self.is_tuple_expr() {
-                    self.parse_tuple_expr();
-                } else {
-                    self.emit_node(SyntaxKind::ParenExpr, |this| {
-                        this.bump(); // (
-                        this.parse_expr();
-                        this.expect(TokenKind::ParenEnd);
-                    });
-                }
+                self.parse_tuple_or_paren_expr();
             }
             Some(TokenKind::BlockBegin) => {
                 // Need lookahead to distinguish record from block
@@ -1421,33 +1371,6 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Check if current position is a tuple expression
-    /// Tuple: (a, b) or (a,) - has comma
-    /// Paren: (a) - no comma
-    fn is_tuple_expr(&self) -> bool {
-        if !self.check(TokenKind::ParenBegin) {
-            return false;
-        }
-
-        // Look ahead to find comma before ParenEnd
-        let mut depth = 0;
-        for i in 1..MAX_LOOKAHEAD {
-            match self.peek_ahead(i) {
-                Some(TokenKind::ParenBegin) => depth += 1,
-                Some(TokenKind::ParenEnd) => {
-                    if depth == 0 {
-                        return false; // no comma found
-                    }
-                    depth -= 1;
-                }
-                Some(TokenKind::Comma) if depth == 0 => return true,
-                None => return false,
-                _ => {}
-            }
-        }
-        false
-    }
-
     /// Check if current position is a record expression
     /// Record: {a = 1, b = 2} - has assignment
     /// Block: {stmt; stmt} - has other tokens
@@ -1470,24 +1393,23 @@ impl<'a> Parser<'a> {
                 && matches!(token2, Some(TokenKind::Assign) | Some(TokenKind::LeftArrow))))
     }
 
-    /// Parse tuple expression: (a, b, c)
-    fn parse_tuple_expr(&mut self) {
-        self.emit_node(SyntaxKind::TupleExpr, |this| {
-            this.expect(TokenKind::ParenBegin);
+    /// Parse tuple expression `(a, b)`, `(a,)` or parenthesized expression `(a)`.
+    ///
+    /// The two are told apart by the token following the first element, so the
+    /// decision is independent of the element's length and needs no lookahead.
+    fn parse_tuple_or_paren_expr(&mut self) {
+        let marker = self.builder.marker();
+        self.expect(TokenKind::ParenBegin);
+        self.parse_expr();
 
-            if !this.check(TokenKind::ParenEnd) {
-                this.parse_expr();
-
-                while this.check(TokenKind::Comma) {
-                    this.bump(); // ,
-                    if !this.check(TokenKind::ParenEnd) {
-                        this.parse_expr();
-                    }
-                }
-            }
-
-            this.expect(TokenKind::ParenEnd);
-        });
+        if self.check(TokenKind::Comma) {
+            self.builder.start_node_at(marker, SyntaxKind::TupleExpr);
+            self.parse_tuple_rest(Self::parse_expr);
+        } else {
+            self.builder.start_node_at(marker, SyntaxKind::ParenExpr);
+            self.expect(TokenKind::ParenEnd);
+        }
+        self.builder.finish_node();
     }
 
     /// Parse record expression: {field1 = expr1, field2 = expr2}

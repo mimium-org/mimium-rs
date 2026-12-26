@@ -218,6 +218,54 @@ mod tests {
         assert_eq!(func_count, 2);
     }
 
+    fn assert_kind_count(source: &str, kind: SyntaxKind, expected: usize) {
+        let tokens = tokenize(source);
+        let preparsed = preparse(&tokens);
+        let (root_id, arena, _tokens, errors) = parse_cst(tokens, &preparsed);
+
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        assert_eq!(
+            count_nodes_by_kind(&arena, root_id, kind),
+            expected,
+            "{kind:?} in {source}"
+        );
+    }
+
+    #[test]
+    fn test_tuple_detection_is_independent_of_element_length() {
+        const TERM_COUNT: usize = 100;
+        let long_expr = vec!["1.0"; TERM_COUNT].join(" + ");
+        let long_record = format!("{{{}}}", vec!["a:float"; TERM_COUNT].join(", "));
+
+        assert_kind_count(&format!("({long_expr}, 2.0)"), SyntaxKind::TupleExpr, 1);
+        assert_kind_count(&format!("({long_expr})"), SyntaxKind::TupleExpr, 0);
+        assert_kind_count(
+            &format!("fn f(x:({long_record}, float)) {{ x }}"),
+            SyntaxKind::TupleType,
+            1,
+        );
+        assert_kind_count(
+            &format!("fn f(x:({long_record}, float)->float) {{ x }}"),
+            SyntaxKind::FunctionType,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_nested_commas_do_not_make_a_tuple() {
+        ["([1, 2])", "({a = 1, b = 2})", "(|x, y| x)", "(f(1, 2))"]
+            .iter()
+            .for_each(|source| {
+                assert_kind_count(source, SyntaxKind::TupleExpr, 0);
+                assert_kind_count(source, SyntaxKind::ParenExpr, 1);
+            });
+        assert_kind_count(
+            "fn f(x:({a:float, b:float})) { x }",
+            SyntaxKind::TupleType,
+            0,
+        );
+    }
+
     #[test]
     fn test_get_cst_depth() {
         let source = "1";
