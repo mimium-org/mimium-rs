@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## v4.1.5
+
+### Fixed bugs
+
+- Passing a record to a function that uses only some of its fields no longer reads the wrong field, e.g. `note.velocity > 0.7` in a function called with `{pitch, velocity}`(#206).
+- WASM: record fields, tuple elements and array elements used directly in comparisons or `if` now use their value instead of their address(#206).
+- Accessing, assigning or destructuring a record field that does not exist is now a compile error instead of reading unrelated memory(#208).
+- `if` inside a tuple or record literal no longer panics the compiler or returns wrong values on WASM(#209).
+- WASM: `not`, `&&` and `||` now return the same results as the VM, including for negative values(#210).
+- Tuples whose first element is long are no longer rejected as a syntax error(#211).
+- Empty functions, empty files and unfinished code no longer panic the compiler(#212).
+
+### Changed behavior
+
+- `([1, 2])`, `({a = 1, b = 2})` and `(|x, y| x)` are now plain parenthesized expressions. They were mistaken for one-element tuples, which are written with a trailing comma: `(a,)`(#211).
+- Declarations with a missing name or body, such as `fn g(x: float)`, are now reported as syntax errors(#212).
+
 ## v4.1.4
 
 ### Improved experience
