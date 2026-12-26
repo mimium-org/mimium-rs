@@ -1,0 +1,22 @@
+// @test {"times":1,"stereo":false,"expected":[15.0],"web":true}
+// Fields used in a function are collected into the type of an unannotated parameter.
+// Every correct case adds its own bit.
+fn second(r){ r.b }
+fn sum(r){ r.a + r.b }
+
+fn expect(actual, expected, bit){
+    if (actual == expected) bit else 0.0
+}
+
+fn dsp(){
+    let r = {a = 1.0, b = 2.0}
+    let nested_sum = |n| n.x.a + n.x.b
+    let destructure = |n| {
+        let {a = x} = n
+        x + n.b
+    }
+    expect(second(r), 2.0, 1.0)
+    + expect(sum(r), 3.0, 2.0)
+    + expect(nested_sum({x = r}), 3.0, 4.0)
+    + expect(destructure(r), 3.0, 8.0)
+}

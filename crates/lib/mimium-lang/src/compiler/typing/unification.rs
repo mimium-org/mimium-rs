@@ -166,7 +166,13 @@ fn unify_types_args(t1: TypeNodeId, t2: TypeNodeId) -> Result<Relation, Vec<Erro
             unify_types(t1, t2)?
         }
         (Type::Record(v), _t) if v.len() == 1 => unify_types_args(v.first().unwrap().ty, t2)?,
-        (_t, Type::Record(v)) if v.len() == 1 && !v.first().unwrap().has_default => {
+        // An undetermined type must become the record itself: unwrapping it here would
+        // lose the field that the callee accesses.
+        (t, Type::Record(v))
+            if v.len() == 1
+                && !v.first().unwrap().has_default
+                && !matches!(t, Type::Intermediate(_)) =>
+        {
             unify_types_args(t1, v.first().unwrap().ty)?
         }
         (_t, Type::Tuple(v)) if v.len() == 1 => unify_types_args(t1, *v.first().unwrap())?,

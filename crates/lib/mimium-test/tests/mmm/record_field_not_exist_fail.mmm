@@ -1,0 +1,27 @@
+// Every function refers to the field `zz`, which none of the records has.
+let global = {a = 1.0, b = 2.0}
+
+fn read_global(){ global.zz }
+fn read_local(){
+    let r = {a = 1.0, b = 2.0}
+    r.zz
+}
+fn read_element(){
+    let rs = [{a = 1.0, b = 2.0}]
+    (rs[0]).zz
+}
+fn assign_field(){
+    let r = {a = 1.0, b = 2.0}
+    r.zz = 3.0
+    r.a
+}
+fn destructure(){
+    let r = {a = 1.0, b = 2.0}
+    let {zz = q} = r
+    q
+}
+fn annotate(){
+    let r:{a:float, zz:float} = {a = 1.0, b = 2.0}
+    r.a
+}
+fn dsp(){ 0.0 }
