@@ -2175,10 +2175,10 @@ impl RustGenerator {
                 }
             }
             Instruction::JmpIf(cond, then_bb, else_bb, _merge_bb) => {
-                let cond_expr = self.scalar_word_expr(func, cond)?;
+                let cond_expr = self.scalar_truthy_expr(func, cond)?;
                 writer.line(format!("pred_bb = {block_index};"))?;
                 writer.line(format!(
-                    "bb = if truthy({cond_expr}) {{ {}usize }} else {{ {}usize }};",
+                    "bb = if {cond_expr} {{ {}usize }} else {{ {}usize }};",
                     then_bb, else_bb
                 ))?;
                 writer.line("continue;")?;
@@ -3752,6 +3752,9 @@ impl RustGenerator {
 
     fn scalar_truthy_expr(&self, func: &Function, value: &VPtr) -> Result<String, String> {
         let (expr, kind) = self.scalar_source_expr(func, value)?;
+        if matches!(value.as_ref(), Value::Register(r) if self.is_pointer_register(func, *r)) {
+            return Ok(format!("truthy(memory.load_word({expr}).unwrap())"));
+        }
         Ok(match kind {
             ScalarStorageKind::F64 => format!("({expr} > 0.0)"),
             ScalarStorageKind::I64 => format!("({expr} != 0)"),

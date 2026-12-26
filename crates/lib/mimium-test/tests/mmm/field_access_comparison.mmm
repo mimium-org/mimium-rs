@@ -1,0 +1,28 @@
+// @test {"times":1,"stereo":false,"expected":[16383.0],"web":true}
+// Every correct case adds its own bit, so a trap (which outputs 0) also fails.
+// Operators must see the value of a field, not its location.
+let note = {pitch = 60.0, velocity = 0.5}
+let pair = (0.5, 0.9)
+let notes = [{pitch = 60.0, velocity = 0.5}, {pitch = 61.0, velocity = 0.9}]
+let zero = {p = 1.0, v = 0.0}
+
+fn expect(actual, expected, bit){
+    if (actual == expected) bit else 0.0
+}
+
+fn dsp(){
+    expect(note.velocity > 0.7, 0.0, 1.0)
+    + expect(note.velocity < 0.2, 0.0, 2.0)
+    + expect(note.velocity >= 0.5, 1.0, 4.0)
+    + expect(note.velocity <= 0.2, 0.0, 8.0)
+    + expect(note.velocity == 0.5, 1.0, 16.0)
+    + expect(note.velocity != 0.5, 0.0, 32.0)
+    + expect(note.velocity > note.pitch, 0.0, 64.0)
+    + expect(note.pitch > 0.7, 1.0, 128.0)
+    + expect(pair.0 < 0.2, 0.0, 256.0)
+    + expect((notes[1]).velocity > 0.7, 1.0, 512.0)
+    + expect(if (zero.v) 1.0 else 0.0, 0.0, 1024.0)
+    + expect(if (0.0) note.velocity else 0.3, 0.3, 2048.0)
+    + expect(zero.v && 1.0, 0.0, 4096.0)
+    + expect(zero.v || 0.0, 0.0, 8192.0)
+}
