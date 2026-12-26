@@ -1,4 +1,5 @@
 mod async_compiler;
+mod logger;
 
 use std::{
     env, fs,
@@ -1280,13 +1281,7 @@ pub fn run_file(
     }
 }
 pub fn lib_main() -> Result<(), Box<dyn std::error::Error>> {
-    if cfg!(debug_assertions) | cfg!(test) {
-        colog::default_builder()
-            .filter_level(log::LevelFilter::Trace)
-            .init();
-    } else {
-        colog::default_builder().init();
-    }
+    logger::init();
 
     let args = Args::parse();
     let config_path = resolve_config_path(args.config.as_ref())?;

@@ -23,7 +23,7 @@ mimium-scheduler = { workspace = true }
 mimium-guitools = { workspace = true }
 mimium-symphonia = { workspace=true }
 state-tree = { workspace = true }
-colog = { workspace = true }
+env_logger = { workspace = true }
 ringbuf = { workspace = true }
 notify = "8.2.0"
 serde = { version = "1", features = ["derive"] }

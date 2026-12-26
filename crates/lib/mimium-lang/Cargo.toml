@@ -15,7 +15,6 @@ ariadne = "0.5"
 string-interner = "0.17.0"
 slotmap = { version = "1.0.7", features = ["serde"] }
 log = { workspace = true }
-colog = { workspace = true }
 half = "2.4.1"
 intx = "0.1.0"
 itertools.workspace = true
