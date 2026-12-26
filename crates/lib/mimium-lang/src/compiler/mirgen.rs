@@ -1912,23 +1912,21 @@ impl Context {
         if len == 0 {
             return (Arc::new(Value::None), unit!(), vec![]);
         }
-        let alloc_insert_point = self.get_current_basicblock().0.len();
-        let dst = self.gen_new_register();
+        // Allocate before evaluating the elements: an element such as `if` or
+        // `match` may switch the current basic block, and the allocation has to
+        // dominate every store into the aggregate.
+        let dst = self.push_inst(Instruction::Alloc(alloc_ty));
         let mut states = vec![];
         for (i, e) in items.iter().enumerate() {
             let (v, elem_ty, s) = self.eval_expr(*e);
             let ptr = self.push_inst(Instruction::GetElement {
                 value: dst.clone(),
-                ty: alloc_ty, // lazyly set after loops,
+                ty: alloc_ty,
                 tuple_offset: i as u64,
             });
             states.extend(s);
             self.push_inst(Instruction::Store(ptr, v, elem_ty));
         }
-        self.get_current_basicblock().0.insert(
-            alloc_insert_point,
-            (dst.clone(), Instruction::Alloc(alloc_ty)),
-        );
 
         // pass only the head of the tuple, and the length can be known
         // from the type information.

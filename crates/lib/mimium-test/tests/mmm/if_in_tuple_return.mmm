@@ -1,0 +1,5 @@
+// @test {"times":2,"stereo":true,"expected":[1.0, 0.0, 1.0, 0.0],"web":true}
+// Without preceding bindings, a misplaced allocation yields wrong values instead of an index panic.
+fn dsp(){
+    (1.0, if (0.5 > 0.7) 1.0 else 0.0)
+}

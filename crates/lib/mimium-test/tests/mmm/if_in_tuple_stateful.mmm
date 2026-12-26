@@ -1,0 +1,10 @@
+// @test {"times":3,"stereo":false,"expected":[123.0, 246.0, 369.0],"web":true}
+fn counter(inc){
+    self + inc
+}
+fn dsp(){
+    let a = 0.5
+    let b = 0.7
+    let (x, y, z) = (counter(1.0), if (a > b) 1.0 else counter(2.0), counter(3.0))
+    x * 100.0 + y * 10.0 + z
+}
