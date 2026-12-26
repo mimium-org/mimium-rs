@@ -21,7 +21,7 @@ use crate::ast::Expr;
 use crate::ast::program::{ModuleInfo, resolve_qualified_path};
 use crate::compiler::intrinsics;
 use crate::interner::{ExprNodeId, Symbol, ToSymbol};
-use crate::pattern::Pattern;
+use crate::pattern::{Pattern, TypedId};
 use crate::utils::error::ReportableError;
 use crate::utils::metadata::Location;
 
@@ -390,6 +390,15 @@ fn convert_expr(ctx: &mut ResolveContext, e_id: ExprNodeId) -> ExprNodeId {
             Expr::Let(pat, new_body, new_then).into_id(loc)
         }
         Expr::Lambda(params, r_type, body) => {
+            // Default values are evaluated outside of the function, so they are
+            // resolved before the parameters come into scope.
+            let params: Vec<_> = params
+                .into_iter()
+                .map(|param| TypedId {
+                    default_value: param.default_value.map(|e| convert_expr(ctx, e)),
+                    ..param
+                })
+                .collect();
             ctx.push_scope();
             for param in &params {
                 ctx.bind_local(param.id);
@@ -892,6 +901,52 @@ mod tests {
             }
             _ => panic!("expected letrec expression"),
         }
+    }
+
+    #[test]
+    fn test_param_default_value_is_resolved_outside_of_params() {
+        let loc = make_loc();
+        let unknownty = Type::Unknown.into_id_with_location(loc.clone());
+        let mut module_info = ModuleInfo::default();
+        module_info
+            .use_alias_map
+            .insert("x".to_symbol(), "mymod$x".to_symbol());
+
+        let sub = Expr::QualifiedVar(QualifiedPath::new(vec![
+            intrinsics::OP_INTRINSIC_MARKER_NS.to_symbol(),
+            intrinsics::SUB.to_symbol(),
+        ]))
+        .into_id(loc.clone());
+        let x = Expr::Var("x".to_symbol()).into_id(loc.clone());
+        let default_value = Expr::Apply(sub, vec![x, x]).into_id(loc.clone());
+        // |x = x - x| x
+        let expr = Expr::Lambda(
+            vec![TypedId::with_default(
+                "x".to_symbol(),
+                unknownty,
+                default_value,
+            )],
+            None,
+            x,
+        )
+        .into_id(loc);
+
+        let (result, errors) =
+            convert_qualified_names(expr, &module_info, &[], PathBuf::from("/test"));
+
+        assert!(errors.is_empty());
+        let Expr::Lambda(params, _, body) = result.to_expr() else {
+            panic!("expected lambda expression");
+        };
+        assert!(matches!(body.to_expr(), Expr::Var(name) if name.as_str() == "x"));
+        let Some(Expr::Apply(fun, args)) = params[0].default_value.map(|e| e.to_expr()) else {
+            panic!("expected a default value with an application");
+        };
+        assert!(matches!(fun.to_expr(), Expr::Var(name) if name.as_str() == intrinsics::SUB));
+        assert!(
+            args.iter()
+                .all(|e| matches!(e.to_expr(), Expr::Var(name) if name.as_str() == "mymod$x"))
+        );
     }
 
     #[test]
