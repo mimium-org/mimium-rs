@@ -7,10 +7,14 @@ on:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
+  # Started on the new tag by trigger_release.yml. A tag pushed with GITHUB_TOKEN does
+  # not start this workflow by itself.
+  workflow_dispatch:
 
 jobs:
   build-package:
     name: Build package (${{ matrix.target }})
+    if: github.ref_type == 'tag'
     strategy:
       fail-fast: false
       matrix:
