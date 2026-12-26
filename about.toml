@@ -1,0 +1,95 @@
+# Configuration of cargo-about, which generates THIRD_PARTY_LICENSES.txt for release archives.
+# See the section "Third-party licenses" in Development.md.
+
+# Licenses that dependencies may use, in order of preference when a crate offers a choice.
+# Generation fails for any other license. Before adding one, check that it is compatible with
+# distributing statically linked binaries under MPL-2.0.
+#
+# Apache-2.0 comes first because its text is complete without a copyright line, which many crates
+# do not ship in their package.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+
+# Only the code that ends up in the distributed binaries matters.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# The sections below cover crates that bundle material under another license than their own.
+# Update a checksum after reviewing the changed license file.
+
+# Fonts embedded in the GUI: Hack, emoji-icon-font, Noto Emoji and Ubuntu.
+# The Ubuntu font license is written in about.hbs instead, since it has no SPDX identifier known to
+# cargo-about, and cargo-about 0.9.3 attaches the wrong files to a `LicenseRef-` identifier.
+[epaint_default_fonts]
+accepted = ["MIT", "Bitstream-Vera", "OFL-1.1"]
+
+[epaint_default_fonts.clarify]
+license = "(MIT OR Apache-2.0) AND MIT AND Bitstream-Vera AND OFL-1.1"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/Hack-Regular.txt"
+license = "MIT AND Bitstream-Vera"
+checksum = "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/emoji-icon-font-mit-license.txt"
+license = "MIT"
+checksum = "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/OFL.txt"
+license = "OFL-1.1"
+checksum = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+
+# The zstd C library.
+[zstd-sys]
+
+[zstd-sys.clarify]
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+
+[[zstd-sys.clarify.files]]
+path = "LICENSE"
+license = "MIT OR Apache-2.0"
+checksum = "a77b7cfeaf911ed410ffbe76f0cb2b24ad8a4d94e7ead5727e914425c416cc63"
+
+[[zstd-sys.clarify.files]]
+path = "zstd/LICENSE"
+license = "BSD-3-Clause"
+checksum = "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+
+# Tables generated from the Unicode Character Database.
+[regex-syntax]
+accepted = ["Apache-2.0", "Unicode-DFS-2016"]
+
+[regex-syntax.clarify]
+license = "(MIT OR Apache-2.0) AND Unicode-DFS-2016"
+
+[[regex-syntax.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+
+[[regex-syntax.clarify.files]]
+path = "src/unicode_tables/LICENSE-UNICODE"
+license = "Unicode-DFS-2016"
+checksum = "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+
+# Its license file is not detected because it combines several notices, including the one of musl.
+[libm.clarify]
+license = "MIT"
+
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"

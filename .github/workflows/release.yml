@@ -59,6 +59,12 @@ jobs:
           cargo build -p mimium-bintools --release --bins
           cargo build --release -p mimium-midi -p mimium-symphonia -p mimium-guitools -F mimium-midi/dynamic-plugin-abi -F mimium-symphonia/dynamic-plugin-abi
 
+      - name: Generate third-party license notices
+        shell: bash
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          scripts/generate_third_party_licenses.sh "${{ matrix.target }}" third-party-licenses
+
       - name: Package release (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -90,6 +96,7 @@ jobs:
           cp -R examples "$pkg_root/examples"
           cp Readme.md "$pkg_root/Readme.md"
           cp LICENSE "$pkg_root/LICENSE"
+          cp third-party-licenses/* "$pkg_root/"
 
           zip -r "${pkg_root}.zip" "$pkg_root"
 
@@ -118,6 +125,7 @@ jobs:
           Copy-Item "examples" "$pkgRoot/examples" -Recurse
           Copy-Item "Readme.md" "$pkgRoot/Readme.md"
           Copy-Item "LICENSE" "$pkgRoot/LICENSE"
+          Copy-Item "third-party-licenses/*" "$pkgRoot/"
 
           Compress-Archive -Path $pkgRoot -DestinationPath "$pkgRoot.zip"
 

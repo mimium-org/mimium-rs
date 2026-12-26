@@ -101,6 +101,8 @@ Take a look at [Code of Conduct](./CODE_OF_CONDUCT) before you make contribution
 
 The source code is licensed under the [Mozilla Puclic License 2.0 (MPL2.0)](LICENSE).
 
+Release archives contain the license notices of the third-party software in `THIRD_PARTY_LICENSES.txt`.
+
 ## Original Author
 
 Tomoya Matsuura/松浦知也 <https://matsuuratomoya.com/en>

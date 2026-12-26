@@ -1505,10 +1505,6 @@ mod test {
         use crate::numeric;
         use crate::types::PType;
         use crate::types::Type;
-        extern crate colog;
-        // colog::default_builder()
-        //     .filter_level(log::LevelFilter::Trace)
-        //     .init();
         // fn test(hoge){
         //   hoge+1
         //}
