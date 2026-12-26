@@ -477,6 +477,9 @@ impl WasmRuntime {
             "floor" => |_caller: Caller<'_, RuntimeState>, x: f64| -> f64 { x.floor() },
             "ceil" => |_caller: Caller<'_, RuntimeState>, x: f64| -> f64 { x.ceil() },
             "log" => |_caller: Caller<'_, RuntimeState>, x: f64| -> f64 { x.ln() },
+            "not" => |_caller: Caller<'_, RuntimeState>, x: f64| -> f64 {
+                if x == 0.0 { 1.0 } else { 0.0 }
+            },
         }
 
         register_math_f2! {

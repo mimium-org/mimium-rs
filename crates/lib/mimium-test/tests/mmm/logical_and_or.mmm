@@ -1,0 +1,15 @@
+// @test {"times":1,"stereo":false,"expected":[110001.0],"web":true}
+// Operands of `&&` and `||` are true only when they are greater than zero,
+// so negative numbers are treated as false.
+// Each case occupies its own decimal digit so that a failure is identifiable.
+
+fn dsp() {
+    let neg_one = 0.0 - 1.0
+    let and_true = 1.0 && 0.5
+    let and_zero = 1.0 && 0.0
+    let and_negative = neg_one && 1.0
+    let or_negative = neg_one || 0.0
+    let or_true = 0.0 || 0.5
+    let or_mixed = neg_one || 1.0
+    and_true + and_zero * 10.0 + and_negative * 100.0 + or_negative * 1000.0 + or_true * 10000.0 + or_mixed * 100000.0
+}

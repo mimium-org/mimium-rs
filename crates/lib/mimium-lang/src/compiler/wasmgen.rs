@@ -128,6 +128,7 @@ struct RuntimeFunctionIndices {
     math_log: u32,
     math_min: u32,
     math_max: u32,
+    math_not: u32,
     // Builtin function imports (from "builtin" module)
     builtin_probeln: u32,
     builtin_probe: u32,
@@ -704,7 +705,7 @@ impl WasmGenerator {
         fn_idx
     }
 
-    /// Setup math function imports (sin/cos/tan/sinh/cosh/tanh/asin/acos/atan/round/floor/ceil/atan2/pow/log/min/max)
+    /// Setup math function imports (sin/cos/tan/sinh/cosh/tanh/asin/acos/atan/round/floor/ceil/log/not/atan2/pow/min/max)
     fn setup_math_imports(&mut self) {
         // Type: (f64) -> f64
         let type_idx_f64_f64 = self.type_section.len();
@@ -724,6 +725,7 @@ impl WasmGenerator {
         self.rt.math_floor = self.add_import_from("math", "floor", type_idx_f64_f64);
         self.rt.math_ceil = self.add_import_from("math", "ceil", type_idx_f64_f64);
         self.rt.math_log = self.add_import_from("math", "log", type_idx_f64_f64);
+        self.rt.math_not = self.add_import_from("math", "not", type_idx_f64_f64);
 
         // Type: (f64, f64) -> f64
         let type_idx_f64_f64_f64 = self.type_section.len();
@@ -2608,30 +2610,20 @@ impl WasmGenerator {
 
             // Logical operations (produce f64 0.0/1.0)
             I::And(a, b) => {
-                // Convert both operands to boolean, AND them, convert to f64
-                self.emit_value_load_typed(a, ValType::F64, func);
-                func.instruction(&W::F64Const(0.0));
-                func.instruction(&W::F64Ne);
-                self.emit_value_load_typed(b, ValType::F64, func);
-                func.instruction(&W::F64Const(0.0));
-                func.instruction(&W::F64Ne);
+                self.emit_truthy_test(a, func);
+                self.emit_truthy_test(b, func);
                 func.instruction(&W::I32And);
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Or(a, b) => {
-                self.emit_value_load_typed(a, ValType::F64, func);
-                func.instruction(&W::F64Const(0.0));
-                func.instruction(&W::F64Ne);
-                self.emit_value_load_typed(b, ValType::F64, func);
-                func.instruction(&W::F64Const(0.0));
-                func.instruction(&W::F64Ne);
+                self.emit_truthy_test(a, func);
+                self.emit_truthy_test(b, func);
                 func.instruction(&W::I32Or);
                 func.instruction(&W::F64ConvertI32U);
             }
             I::Not(a) => {
-                self.emit_value_load_typed(a, ValType::F64, func);
-                func.instruction(&W::F64Const(0.0));
-                func.instruction(&W::F64Eq);
+                self.emit_truthy_test(a, func);
+                func.instruction(&W::I32Eqz);
                 func.instruction(&W::F64ConvertI32U);
             }
 
@@ -4760,6 +4752,17 @@ impl WasmGenerator {
         }
     }
 
+    /// Push an i32 boolean telling whether a numeric value is truthy.
+    ///
+    /// Only values strictly greater than zero are truthy, matching the logical
+    /// instructions of the VM backend.
+    fn emit_truthy_test(&mut self, value: &VPtr, func: &mut Function) {
+        use wasm_encoder::Instruction as W;
+        self.emit_value_load_typed(value, ValType::F64, func);
+        func.instruction(&W::F64Const(0.0));
+        func.instruction(&W::F64Gt);
+    }
+
     /// Resolve an external function name to a WASM import index.
     /// Returns None for unknown external functions.
     fn resolve_ext_function(&self, name: &Symbol) -> Option<u32> {
@@ -4836,6 +4839,7 @@ impl WasmGenerator {
             "log" => Some(self.rt.math_log),
             "min" => Some(self.rt.math_min),
             "max" => Some(self.rt.math_max),
+            "not" => Some(self.rt.math_not),
             _ => {
                 // Check plugin functions
                 self.plugin_fns.functions.get(name).copied()
