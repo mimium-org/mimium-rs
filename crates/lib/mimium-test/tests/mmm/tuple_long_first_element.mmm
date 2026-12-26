@@ -1,0 +1,19 @@
+// @test {"times":1,"stereo":false,"expected":[137.0],"web":true}
+// Tuples whose first element spans many tokens, both in expressions and in types.
+fn sum_nested(t:((float,(float,(float,(float,(float,(float,float)))))),float))->float{
+    let ((a,(b,(c,(d,(e,(f,g)))))),h) = t
+    a+b+c+d+e+f+g+h
+}
+fn apply(f:(float,float,float,float,float,float,float,float,float,float,float)->float)->float{
+    f(1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.0)
+}
+fn dsp(){
+    let (q, z) = ((1.0, 1.0 + 1.0 - 1.0 + 1.0 - 1.0 + 1.0 - 1.0 + 1.0 - 1.0 + 1.0), 5.0)
+    let (x, y) = q
+    // Commas inside brackets and lambda parameters do not make a tuple.
+    let arr = ([1.0, 2.0, 3.0])
+    let add = (|a, b| a + b)
+    let nested = sum_nested(((1.0,(0.0,(0.0,(0.0,(0.0,(0.0,0.0)))))),0.0))
+    let applied = apply(|a,b,c,d,e,f,g,h,i,j,k| a+b+c+d+e+f+g+h+i+j+k)
+    x * 100.0 + y * 10.0 + z + arr[1] - add(1.0, 3.0) + nested + applied + 1.0
+}

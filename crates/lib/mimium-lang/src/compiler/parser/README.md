@@ -60,10 +60,12 @@ Parses token indices into a Green Tree (Concrete Syntax Tree).
 - Can be shared and cached across multiple uses
 - Implements recursive descent parsing
 - **Lookahead Disambiguation**:
-  - Tuples `(a, b)` vs parenthesized expressions `(a)`
   - Records `{a = 1}` vs blocks `{stmt}`
-  - Tuples require a comma (single element tuples need trailing comma)
   - Records require field assignment pattern `ident = expr`
+- **Retroactive Wrapping** (node kind chosen after parsing the first element, using a `Marker`):
+  - Tuples `(a, b)` vs parenthesized expressions `(a)`, for both expressions and types
+  - Function types `(A, B) -> R` vs tuple or parenthesized types
+  - Tuples require a comma (single element tuples need trailing comma)
 
 ### 4. Red Tree / AST (`red.rs`, `lower.rs`)
 
