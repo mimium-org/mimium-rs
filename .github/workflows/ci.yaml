@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its outdated run. Runs on main and dev finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cargo_test:
     name: "cargo test (OS: ${{ matrix.config.os }}"
@@ -44,10 +49,29 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo test -- --test-threads=1
-        name: test VM backend
-      - run: cargo test -- --test-threads=1
-        name: test wasm backend
-        env: 
-          MIMIUM_BACKEND: wasm
-          
+      - name: Build tests
+        run: cargo test --no-run
+      # Tests must not share a process because of the session globals, but the two
+      # backends can run at the same time in separate processes.
+      - name: Test VM and wasm backends
+        shell: bash
+        run: |
+          cargo test -- --test-threads=1 > "$RUNNER_TEMP/vm.log" 2>&1 &
+          vm_pid=$!
+          MIMIUM_BACKEND=wasm cargo test -- --test-threads=1 > "$RUNNER_TEMP/wasm.log" 2>&1 &
+          wasm_pid=$!
+
+          vm_status=0
+          wasm_status=0
+          wait "$vm_pid" || vm_status=$?
+          wait "$wasm_pid" || wasm_status=$?
+
+          for backend in vm wasm; do
+            echo "::group::$backend backend"
+            cat "$RUNNER_TEMP/$backend.log"
+            echo "::endgroup::"
+          done
+
+          if [ "$vm_status" -ne 0 ]; then echo "::error::VM backend tests failed"; fi
+          if [ "$wasm_status" -ne 0 ]; then echo "::error::wasm backend tests failed"; fi
+          [ "$vm_status" -eq 0 ] && [ "$wasm_status" -eq 0 ]
