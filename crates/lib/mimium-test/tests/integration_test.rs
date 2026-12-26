@@ -285,6 +285,26 @@ fn parameter_pack_record_fail2() {
 }
 
 #[test]
+fn record_field_not_exist_fail() {
+    const MISSING_FIELD_USES: usize = 6;
+    let res = run_error_test("record_field_not_exist_fail.mmm", false);
+    let messages = res.iter().map(|e| e.get_message()).collect::<Vec<_>>();
+    assert_eq!(messages.len(), MISSING_FIELD_USES, "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.contains("Field \"zz\" does not exist")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn record_inferred_param_missing_field_fail() {
+    let res = run_error_test("record_inferred_param_missing_field_fail.mmm", false);
+    assert_eq!(res.len(), 1);
+}
+
+#[test]
 fn tuple_binop_len_mismatch_fail() {
     let res = run_error_test("tuple_binop_len_mismatch_fail.mmm", false);
     assert_eq!(res.len(), 1);

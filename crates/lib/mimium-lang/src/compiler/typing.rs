@@ -8,7 +8,7 @@ use crate::utils::metadata::Location;
 use crate::utils::{environment::Environment, error::ReportableError};
 use crate::{function, integer, numeric, unit};
 use itertools::Itertools;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
@@ -620,6 +620,9 @@ pub struct InferContext {
     stage: EvalStage,
     instantiated_map: BTreeMap<TypeSchemeId, TypeNodeId>, //from type scheme to typevar
     generalize_map: BTreeMap<IntermediateId, TypeSchemeId>,
+    /// Type variables whose record type was inferred only from field accesses.
+    /// Further accesses may add fields to them, unlike to a known record.
+    open_record_vars: BTreeSet<IntermediateId>,
     result_memo: BTreeMap<ExprKey, TypeNodeId>,
     explicit_type_param_scopes: Vec<BTreeMap<Symbol, TypeNodeId>>,
     file_path: PathBuf,
@@ -653,6 +656,7 @@ impl InferContext {
             stage: EvalStage::Stage(0), // Start at stage 0
             instantiated_map: Default::default(),
             generalize_map: Default::default(),
+            open_record_vars: Default::default(),
             result_memo: Default::default(),
             explicit_type_param_scopes: Default::default(),
             file_path,
@@ -2013,6 +2017,7 @@ impl InferContext {
         let (body_t, loc_b) = body.clone();
         let should_generalize =
             !matches!(&pat, Pattern::Single(id) if *id == "record_update_temp".to_symbol());
+        let is_record_pattern = matches!(&pat, Pattern::Record(_));
         let mut bind_item = |pat| {
             let newloc = ty.to_loc();
             let ity = self.gen_intermediate_type_with_location(newloc.clone());
@@ -2063,7 +2068,21 @@ impl InferContext {
                 (pat, loc_p.clone()),
             )]),
         }?;
+        let loc_pat = pat_t.to_loc();
+        // Destructuring only tells which fields the value has at least, just like
+        // field accesses do.
+        if is_record_pattern && let Type::Intermediate(tv) = body_t.get_root().to_type() {
+            let var = tv.read().unwrap().var;
+            self.open_record_vars.insert(var);
+        }
         let rel = self.unify_types(pat_t, body_t)?;
+        if let Some(field) = self.find_missing_field(pat_t, body_t) {
+            return Err(vec![Error::FieldNotExist {
+                field,
+                loc: loc_pat,
+                et: body_t,
+            }]);
+        }
         if should_generalize {
             Ok(self.generalize(pat_t))
         } else {
@@ -2132,8 +2151,8 @@ impl InferContext {
     /// Three cases:
     /// 1. Completely unresolved intermediate — constrain with `{field: ?a}`.
     /// 2. Resolves to a record containing `field` — return the field type.
-    /// 3. Record exists but `field` is missing and the outer type is an
-    ///    intermediate — extend the record constraint via unification.
+    /// 3. Record exists but `field` is missing — extend the record if it was
+    ///    inferred from field accesses, otherwise report an error.
     fn infer_field_access(
         &mut self,
         et: TypeNodeId,
@@ -2160,6 +2179,8 @@ impl InferContext {
                 }])
                 .into_id_with_location(loc);
                 let _rel = self.unify_types(et, expected)?;
+                let var = tv.read().unwrap().var;
+                self.open_record_vars.insert(var);
                 return Ok(field_ty);
             }
         }
@@ -2172,16 +2193,51 @@ impl InferContext {
         }
     }
 
-    /// When a record type is known but doesn't yet contain `field`, extend
-    /// the record constraint via unification. Falls back to `FieldNotExist`
-    /// when the expression type is not an intermediate.
+    /// Check whether `ty` is a type variable whose record type may still grow.
+    fn is_open_record(&self, ty: TypeNodeId) -> bool {
+        match ty.to_type() {
+            Type::Intermediate(tv) => {
+                let (var, parent) = {
+                    let guard = tv.read().unwrap();
+                    (guard.var, guard.parent)
+                };
+                self.open_record_vars.contains(&var)
+                    || parent.is_some_and(|parent| self.is_open_record(parent))
+            }
+            _ => false,
+        }
+    }
+
+    /// Find a field that `required` has but `actual` lacks, including nested records.
+    fn find_missing_field(&self, required: TypeNodeId, actual: TypeNodeId) -> Option<Symbol> {
+        match (
+            self.peel_to_inner(required).to_type(),
+            self.peel_to_inner(actual).to_type(),
+        ) {
+            (Type::Record(required), Type::Record(actual)) => {
+                required
+                    .iter()
+                    .find_map(|r| match actual.iter().find(|a| a.key == r.key) {
+                        Some(a) => self.find_missing_field(r.ty, a.ty),
+                        None => (!r.has_default).then_some(r.key),
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    /// Add `field` to a record type that was inferred from earlier field accesses,
+    /// e.g. for the parameter in `|r| r.a + r.b`. Any other record has a fixed set
+    /// of fields, so the access is reported as `FieldNotExist`.
     fn extend_record_with_field(
         &mut self,
         et: TypeNodeId,
         field: Symbol,
         loc: Location,
     ) -> Result<TypeNodeId, Vec<Error>> {
-        if let Type::Intermediate(tv) = et.to_type() {
+        if self.is_open_record(et)
+            && let Type::Intermediate(tv) = et.to_type()
+        {
             let existing_fields = {
                 let tv = tv.read().unwrap();
                 match tv.parent.map(|p| p.to_type()) {
