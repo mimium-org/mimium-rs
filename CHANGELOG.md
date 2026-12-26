@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### Fixed bugs
+
+- Default values of parameters can contain operators and qualified names, such as `fn f(x, min=-0.7)`, also in programs without macros. Such programs panicked the compiler, for example with only `use drive::clamp`.
+
 ## v4.1.5
 
 ### Fixed bugs
