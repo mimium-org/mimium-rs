@@ -5,6 +5,9 @@
 ### Fixed bugs
 
 - Default values of parameters can contain operators and qualified names, such as `fn f(x, min=-0.7)`, also in programs without macros. Such programs panicked the compiler, for example with only `use drive::clamp`.
+- Calls with an incomplete record, such as `f({a = 1.0, ..})`, now fill in the default values of the omitted parameters. The VM returned wrong values and WASM made an invalid module.
+- Operators and `self` in an incomplete record, such as `f({a = -1.0, ..})`, no longer panic the compiler.
+- Leaving out a parameter without a default value, or giving a field twice, in an incomplete record is now a compile error.
 
 ## v4.1.5
 

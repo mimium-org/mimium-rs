@@ -1,0 +1,8 @@
+// `b` has no default value, so `..` cannot leave it out.
+fn f(a, b, c=0.5){
+    a + b + c
+}
+
+fn dsp(){
+    f({a = 1.0, ..})
+}

@@ -44,6 +44,31 @@ where
     (converted_params, found_any, all_errs)
 }
 
+fn convert_record_fields<F>(
+    fields: Vec<RecordField>,
+    conversion: &F,
+) -> (Vec<RecordField>, bool, Vec<Error>)
+where
+    F: Fn(ExprNodeId) -> (ConvertResult, Vec<Error>),
+{
+    let (results, errs): (Vec<_>, Vec<_>) = fields
+        .into_iter()
+        .map(|RecordField { name, expr }| {
+            let (res, errs) = conversion(expr);
+            ((name, res), errs)
+        })
+        .unzip();
+    let found_any = results.iter().any(|(_, res)| res.found_any);
+    let fields = results
+        .into_iter()
+        .map(|(name, res)| RecordField {
+            name,
+            expr: res.expr,
+        })
+        .collect();
+    (fields, found_any, errs.concat())
+}
+
 // This applies conversion() recursively. This is intended to be used in the `_`
 // branch of pattern matching so that particular types of epressions can be
 // caught and treated differently.
@@ -226,26 +251,14 @@ where
             (ConvertResult { expr, found_any }, errs.concat())
         }
         Expr::RecordLiteral(fields) => {
-            let (res_vec, errs): (Vec<_>, Vec<_>) = fields
-                .into_iter()
-                .map(|f| {
-                    let (res, errs) = conversion(f.expr);
-                    (
-                        (
-                            RecordField {
-                                name: f.name,
-                                expr: res.expr,
-                            },
-                            res.found_any,
-                        ),
-                        errs,
-                    )
-                })
-                .unzip();
-            let expr = Expr::RecordLiteral(res_vec.clone().into_iter().map(|e| e.0).collect())
-                .into_id(loc);
-            let found_any = res_vec.into_iter().any(|f| f.1);
-            (ConvertResult { expr, found_any }, errs.concat())
+            let (fields, found_any, errs) = convert_record_fields(fields, &conversion);
+            let expr = Expr::RecordLiteral(fields).into_id(loc);
+            (ConvertResult { expr, found_any }, errs)
+        }
+        Expr::ImcompleteRecord(fields) => {
+            let (fields, found_any, errs) = convert_record_fields(fields, &conversion);
+            let expr = Expr::ImcompleteRecord(fields).into_id(loc);
+            (ConvertResult { expr, found_any }, errs)
         }
         Expr::RecordUpdate(_record, _fields) => {
             // RecordUpdate should not exist at this stage - it should have been expanded earlier

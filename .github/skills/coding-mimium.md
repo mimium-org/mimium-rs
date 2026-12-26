@@ -22,7 +22,7 @@ mimium has a similar syntax to Rust language but has slightly different specs.
   - `a |> f` applies a function: it is equivalent to `f(a)`. The right side is a function, without `_`.
   - `a ||> f(_, b)` is the macro pipe: it puts `a` in the place of `_`, so it is equivalent to `f(a, b)`. Use it when the function takes more arguments.
   - `a |> f(_, b)` is an error, and so is `_` without a pipe, as in `let g = f(_, b)`. Write `|x| f(x, b)` there.
-- Parameters can have default values, as in `fn f(a, b=0.5){...}`. To leave some out, pass a record with the names of the others: `f({a = 1.0})`. `f(1.0)` is a type error. Do not end the record with `..`, as in `f({a = 1.0, ..})`: the default values are lost.
+- Parameters can have default values, as in `fn f(a, b=0.5){...}`. To leave some out, pass a record with the names of the others: `f({a = 1.0})`. `f(1.0)` is a type error. The record can also end with `..`, as in `f({a = 1.0, ..})`, to show that some are left out.
 - `let` variables can be assigned again with `x = x + 1.0`. There is no `let mut`.
 - Do not name a function like the function behind an operator: `add`, `sub`, `mult`, `div`, `modulo`, `pow`, `neg`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `and`, `or`. The operator would call yours, so `fn sub(a,b){ a - b }` calls itself without end.
 - Built-in functions: `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh`, `atan`, `atan2`, `sqrt`, `abs`, `log` (natural), `min`, `max`, `ceil`, `floor`, `round`.
