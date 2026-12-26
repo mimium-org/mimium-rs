@@ -1,0 +1,7 @@
+// @test {"times":2,"stereo":false,"expected":[235.0, 235.0],"web":true}
+fn dsp(){
+    let a = 0.5
+    let b = 0.7
+    let r = {x = if (a > b) 1.0 else 2.0, y = if (a < b) 3.0 else 4.0, z = 5.0}
+    r.x * 100.0 + r.y * 10.0 + r.z
+}

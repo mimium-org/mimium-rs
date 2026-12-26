@@ -1,0 +1,8 @@
+// @test {"times":2,"stereo":false,"expected":[1235.0, 1235.0],"web":true}
+// Elements containing `if` switch basic blocks while the tuple is being built.
+fn dsp(){
+    let a = 0.5
+    let b = 0.7
+    let (w, (x, y), z) = (1.0, (if (a > b) 1.0 else 2.0, if (a < b) 3.0 else 4.0), 5.0)
+    w * 1000.0 + x * 100.0 + y * 10.0 + z
+}
