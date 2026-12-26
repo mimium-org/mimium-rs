@@ -5128,7 +5128,9 @@ impl WasmGenerator {
 mod tests {
     use super::*;
     use crate::interner::ToSymbol;
-    use crate::test_utils::{compile_to_mir, repo_test_artifact_path, run_wasm_dsp_f64};
+    use crate::test_utils::{
+        compile_to_mir, repo_test_artifact_path, run_wasm_dsp_f64, write_test_artifact,
+    };
 
     #[test]
     fn test_wasmgen_create() {
@@ -5174,8 +5176,7 @@ mod tests {
         let wasm_bytes = generator.generate().expect("WASM generation failed");
 
         // Write to tracked testdata directory for inspection
-        let wasm_path = repo_test_artifact_path("test_simple_return_from_test.wasm");
-        std::fs::write(&wasm_path, &wasm_bytes).expect("Failed to write WASM file");
+        let wasm_path = write_test_artifact("test_simple_return_from_test.wasm", &wasm_bytes);
 
         eprintln!(
             "Generated WASM file: {:?} ({} bytes)",
@@ -5251,8 +5252,7 @@ fn dsp() -> float { helper(21.0) }
         let wasm_bytes = generator.generate().expect("WASM generation failed");
 
         // Write to tracked testdata directory for inspection
-        let wasm_path = repo_test_artifact_path("test_function_call_from_test.wasm");
-        std::fs::write(&wasm_path, &wasm_bytes).expect("Failed to write WASM file");
+        let wasm_path = write_test_artifact("test_function_call_from_test.wasm", &wasm_bytes);
 
         eprintln!(
             "Generated function call WASM: {:?} ({} bytes)",
@@ -5283,8 +5283,7 @@ fn dsp() -> float {
         let wasm_bytes = generator.generate().expect("WASM generation failed");
 
         // Write to tracked testdata directory for inspection
-        let wasm_path = repo_test_artifact_path("test_integration.wasm");
-        std::fs::write(&wasm_path, &wasm_bytes).expect("Failed to write WASM file");
+        let wasm_path = write_test_artifact("test_integration.wasm", &wasm_bytes);
 
         eprintln!(
             "Generated WASM file: {:?} ({} bytes)",
@@ -5300,8 +5299,7 @@ fn dsp() -> float {
         let wasm_bytes = generator.generate().expect("WASM generation failed");
 
         // Write to tracked testdata directory for inspection
-        let wasm_path = repo_test_artifact_path(&format!("{test_name}.wasm"));
-        std::fs::write(&wasm_path, &wasm_bytes).expect("Failed to write WASM file");
+        write_test_artifact(&format!("{test_name}.wasm"), &wasm_bytes);
 
         let engine = wasmtime::Engine::default();
         let result = wasmtime::Module::new(&engine, &wasm_bytes);

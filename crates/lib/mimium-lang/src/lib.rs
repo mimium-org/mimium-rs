@@ -394,12 +394,33 @@ pub(crate) mod test_utils {
             .join("\n")
     }
 
+    /// Create a directory for the files of the test `name`. It is unique to this process,
+    /// because the test suite may run in several processes at the same time.
+    pub(crate) fn create_test_tmp_dir(name: &str) -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tmp")
+            .join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("Failed to create test temporary directory");
+        path
+    }
+
     pub(crate) fn repo_test_artifact_path(filename: &str) -> PathBuf {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("testdata");
         path.push("generated");
         std::fs::create_dir_all(&path).expect("Failed to create test artifact directory");
         path.push(filename);
+        path
+    }
+
+    /// Write a generated file that other tests may read. The file is renamed into place,
+    /// so that a test in another process never sees partial content.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn write_test_artifact(filename: &str, content: &[u8]) -> PathBuf {
+        let path = repo_test_artifact_path(filename);
+        let partial = repo_test_artifact_path(&format!("{filename}.{}", std::process::id()));
+        std::fs::write(&partial, content).expect("Failed to write test artifact");
+        std::fs::rename(&partial, &path).expect("Failed to move test artifact into place");
         path
     }
 

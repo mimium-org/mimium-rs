@@ -88,8 +88,9 @@ fn programs_run_in_another_process() {
 
 fn send_and_compare() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("program_transfer");
-    let _ = std::fs::remove_dir_all(&dir);
+    // The test suite may run in several processes at the same time.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("program_transfer-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let expected = files_with_extension(&root.join("tests/mmm"), "mmm")
@@ -120,6 +121,7 @@ fn send_and_compare() {
         .map(|(p, _)| p.file_stem().unwrap())
         .collect::<Vec<_>>();
     assert!(mismatches.is_empty(), "{mismatches:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -112,12 +112,12 @@ fn dsp(){
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod native_test {
     use super::*;
+    use crate::test_utils::create_test_tmp_dir;
     use std::fs;
 
     #[test]
     fn parse_error_in_included_file_tracks_included_path() {
-        let base_dir = std::env::current_dir().unwrap().join("tmp");
-        fs::create_dir_all(&base_dir).unwrap();
+        let base_dir = create_test_tmp_dir("resolve_include_error");
 
         let child_rel = "resolve_include_child_error.mmm";
         let root_path = base_dir.join("resolve_include_root_error.mmm");
@@ -146,5 +146,6 @@ mod native_test {
         assert_eq!(labels[0].0.path, expected_child_path);
         let expected_start = child_source.find('{').unwrap();
         assert_eq!(labels[0].0.span, expected_start..expected_start + 1);
+        fs::remove_dir_all(base_dir).unwrap();
     }
 }
