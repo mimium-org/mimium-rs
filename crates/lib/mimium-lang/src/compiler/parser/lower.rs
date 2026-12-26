@@ -536,7 +536,10 @@ impl<'a> Lowerer<'a> {
         let body = if self.arena.kind(body_node) == Some(SyntaxKind::BlockExpr) {
             // Flatten block body to then-expression for function definitions
             let stmts = self.lower_block_statements(body_node);
-            into_then_expr(&stmts).unwrap_or_else(|| Expr::Error.into_id_without_span())
+            into_then_expr(&stmts).unwrap_or_else(|| {
+                let loc = self.location_from_span(self.node_span(body_node).unwrap_or(0..0));
+                Expr::Block(None).into_id(loc)
+            })
         } else {
             self.lower_expr(body_node)
         };
@@ -1821,7 +1824,7 @@ pub fn parse_to_expr(
 
     if prog.statements.is_empty() {
         return (
-            Expr::Error.into_id_without_span(),
+            Expr::Block(None).into_id_without_span(),
             crate::ast::program::ModuleInfo::new(),
             errs,
         );

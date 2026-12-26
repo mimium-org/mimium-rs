@@ -437,33 +437,7 @@ impl<'a> Parser<'a> {
 
     /// Parse macro declaration: macro name(params) { body }
     fn parse_macro_decl(&mut self) {
-        self.emit_node(SyntaxKind::FunctionDecl, |this| {
-            this.expect(TokenKind::Macro);
-
-            // Mark macro name with IdentFunction kind
-            if this.check(TokenKind::Ident) {
-                if let Some(&token_idx) = this.preparsed.token_indices.get(this.current) {
-                    this.tokens[token_idx].kind = TokenKind::IdentFunction;
-                }
-                this.bump();
-            }
-
-            // Parameters
-            if this.check(TokenKind::ParenBegin) {
-                this.parse_param_list();
-            }
-
-            // Optional return type annotation after '->'
-            if this.check(TokenKind::Arrow) {
-                this.bump();
-                this.parse_type();
-            }
-
-            // Body
-            if this.check(TokenKind::BlockBegin) {
-                this.parse_block_expr();
-            }
-        });
+        self.parse_function_like_decl(TokenKind::Macro);
     }
 
     /// Parse include statement: include("filename.mmm")
@@ -543,15 +517,24 @@ impl<'a> Parser<'a> {
 
     /// Parse function declaration: fn name(params) { body }
     fn parse_function_decl(&mut self) {
+        self.parse_function_like_decl(TokenKind::Function);
+    }
+
+    /// Parse the common form of `fn` and `macro` declarations: keyword name(params) -> type { body }
+    /// The name and the body are mandatory.
+    fn parse_function_like_decl(&mut self, keyword: TokenKind) {
         self.emit_node(SyntaxKind::FunctionDecl, |this| {
-            this.expect(TokenKind::Function);
+            this.expect(keyword);
 
             // Mark function name with IdentFunction kind
-            if this.check(TokenKind::Ident) {
-                if let Some(&token_idx) = this.preparsed.token_indices.get(this.current) {
-                    this.tokens[token_idx].kind = TokenKind::IdentFunction;
-                }
+            if this.check(TokenKind::Ident)
+                && let Some(&token_idx) = this.preparsed.token_indices.get(this.current)
+            {
+                this.tokens[token_idx].kind = TokenKind::IdentFunction;
                 this.bump();
+            } else {
+                // Record the error only; the rest is still parsed for recovery.
+                this.expect(TokenKind::Ident);
             }
 
             // Parameters
@@ -568,6 +551,8 @@ impl<'a> Parser<'a> {
             // Body
             if this.check(TokenKind::BlockBegin) {
                 this.parse_block_expr();
+            } else {
+                this.expect(TokenKind::BlockBegin);
             }
         });
     }
@@ -1140,8 +1125,13 @@ impl<'a> Parser<'a> {
                 });
             }
             _ => {
-                // Error: unexpected token for type
-                if !self.is_at_end() {
+                // Error: missing or unexpected token for type
+                if self.is_at_end() {
+                    self.add_error(ParserError::unexpected_eof(
+                        self.current_token_index(),
+                        "type",
+                    ));
+                } else {
                     self.add_error(ParserError::unexpected_token(
                         self.current_token_index(),
                         "type",
@@ -1361,12 +1351,10 @@ impl<'a> Parser<'a> {
             }
 
             // Body expression
-            if !this.is_at_end() {
-                if this.check(TokenKind::BlockBegin) {
-                    this.parse_block_expr();
-                } else {
-                    this.parse_expr();
-                }
+            if this.check(TokenKind::BlockBegin) {
+                this.parse_block_expr();
+            } else {
+                this.parse_expr();
             }
         });
     }

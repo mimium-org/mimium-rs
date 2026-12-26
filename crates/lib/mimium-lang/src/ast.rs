@@ -125,42 +125,65 @@ pub enum Expr {
 }
 
 impl ExprNodeId {
-    /// Check whether the AST contains any staging constructs (Bracket, Escape,
-    /// or MacroExpand).  Programs without these are plain stage-1 code and do
-    /// not need to be wrapped / processed through the staging pipeline.
-    pub fn has_staging_constructs(self) -> bool {
-        self.has_staging_rec()
-    }
-
-    fn has_staging_rec(self) -> bool {
-        let conv = |e: &Self| e.has_staging_rec();
-        let conv_opt = |e: &Option<Self>| e.as_ref().is_some_and(|e| e.has_staging_rec());
-        let convvec = |es: &[Self]| es.iter().any(|e| e.has_staging_rec());
-        let convfields = |fs: &[RecordField]| fs.iter().any(|f| f.expr.has_staging_rec());
+    /// Direct sub-expressions of this node, in source order.
+    fn child_exprs(self) -> Vec<Self> {
+        let field_exprs = |fields: Vec<RecordField>| fields.into_iter().map(|f| f.expr);
         match self.to_expr() {
-            Expr::Bracket(_) | Expr::Escape(_) | Expr::MacroExpand(..) => true,
             Expr::Proj(e, _)
             | Expr::FieldAccess(e, _)
             | Expr::UniOp(_, e)
             | Expr::Paren(e)
             | Expr::Lambda(_, _, e)
-            | Expr::Feed(_, e) => conv(&e),
+            | Expr::Feed(_, e)
+            | Expr::Bracket(e)
+            | Expr::Escape(e) => vec![e],
             Expr::ArrayAccess(e1, e2) | Expr::BinOp(e1, _, e2) | Expr::Assign(e1, e2) => {
-                conv(&e1) || conv(&e2)
+                vec![e1, e2]
             }
-            Expr::Block(e) => conv_opt(&e),
-            Expr::Tuple(es) | Expr::ArrayLiteral(es) => convvec(&es),
-            Expr::RecordLiteral(fields) | Expr::ImcompleteRecord(fields) => convfields(&fields),
-            Expr::RecordUpdate(e, fields) => conv(&e) || convfields(&fields),
-            Expr::Apply(e, args) => conv(&e) || convvec(&args),
+            Expr::Block(e) => e.into_iter().collect(),
+            Expr::Tuple(es) | Expr::ArrayLiteral(es) => es,
+            Expr::RecordLiteral(fields) | Expr::ImcompleteRecord(fields) => {
+                field_exprs(fields).collect()
+            }
+            Expr::RecordUpdate(e, fields) => {
+                std::iter::once(e).chain(field_exprs(fields)).collect()
+            }
+            Expr::Apply(e, args) | Expr::MacroExpand(e, args) => {
+                std::iter::once(e).chain(args).collect()
+            }
             Expr::Then(e1, e2) | Expr::Let(_, e1, e2) | Expr::LetRec(_, e1, e2) => {
-                conv(&e1) || conv_opt(&e2)
+                std::iter::once(e1).chain(e2).collect()
             }
-            Expr::If(cond, then, orelse) => conv(&cond) || conv(&then) || conv_opt(&orelse),
-            Expr::Match(scrutinee, arms) => {
-                conv(&scrutinee) || arms.iter().any(|arm| arm.body.has_staging_rec())
-            }
-            _ => false,
+            Expr::If(cond, then, orelse) => [cond, then].into_iter().chain(orelse).collect(),
+            Expr::Match(scrutinee, arms) => std::iter::once(scrutinee)
+                .chain(arms.into_iter().map(|arm| arm.body))
+                .collect(),
+            Expr::Literal(_) | Expr::Var(_) | Expr::QualifiedVar(_) | Expr::Error => vec![],
+        }
+    }
+
+    /// Check whether the AST contains any staging constructs (Bracket, Escape,
+    /// or MacroExpand).  Programs without these are plain stage-1 code and do
+    /// not need to be wrapped / processed through the staging pipeline.
+    pub fn has_staging_constructs(self) -> bool {
+        matches!(
+            self.to_expr(),
+            Expr::Bracket(_) | Expr::Escape(_) | Expr::MacroExpand(..)
+        ) || self
+            .child_exprs()
+            .into_iter()
+            .any(Self::has_staging_constructs)
+    }
+
+    /// Collect all [`Expr::Error`] nodes in the AST.
+    pub fn collect_error_nodes(self) -> Vec<Self> {
+        match self.to_expr() {
+            Expr::Error => vec![self],
+            _ => self
+                .child_exprs()
+                .into_iter()
+                .flat_map(Self::collect_error_nodes)
+                .collect(),
         }
     }
 
