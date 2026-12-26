@@ -478,6 +478,10 @@ impl<H: MimiumHost> MimiumProgram<H> {
                 let rhs = word_to_f64(*args.get(1).ok_or_else(|| "max expects 2 args".to_string())?);
                 Ok(vec![f64_to_word(lhs.max(rhs))])
             }
+            "not" => {
+                let value = word_to_f64(*args.get(0).ok_or_else(|| "not expects 1 arg".to_string())?);
+                Ok(vec![f64_to_word(if value == 0.0 { 1.0 } else { 0.0 })])
+            }
             "probe" => Ok(args.first().copied().into_iter().collect()),
             "probeln" => Ok(args.first().copied().into_iter().collect()),
             "len" => {

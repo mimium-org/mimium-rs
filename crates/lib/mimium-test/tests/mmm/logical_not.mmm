@@ -1,0 +1,7 @@
+// @test {"times":1,"stereo":false,"expected":[1001.0],"web":true}
+// `not` returns 1.0 only when its argument is exactly zero.
+// Each case occupies its own decimal digit so that a failure is identifiable.
+
+fn dsp() {
+    not(0.0) + not(1.0) * 10.0 + not(0.0 - 1.0) * 100.0 + not(not(1.0)) * 1000.0
+}
