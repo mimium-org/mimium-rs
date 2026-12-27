@@ -1,0 +1,39 @@
+// Test: `use` accepts every kind of existing members, even if they are never used
+mod shapes {
+    pub type Shape = Circle(float) | Empty
+    pub type alias Size = float
+    let scale = 3.0
+    pub fn scaled(x) { x * scale }
+    fn hidden() { 0.0 }
+    mod inner {
+        pub fn one() { 1.0 }
+    }
+    use inner::one
+    pub fn two() { one() + 1.0 }
+}
+// A global variable with the same name in another module
+mod other {
+    let scale = 5.0
+    pub fn other_scaled(x) { x * scale }
+}
+mod reexport {
+    pub use shapes::*
+    pub use shapes::inner::one
+}
+
+use shapes::Shape
+use shapes::Circle
+use shapes::Size
+use shapes::scale
+use shapes::hidden
+use shapes::inner
+use shapes::inner::*
+use shapes::Shape::*
+use shapes::{scaled, two}
+use reexport::one
+use reexport::scaled
+use core
+
+fn dsp(){
+    shapes::scaled(2.0) + two() + one()
+}

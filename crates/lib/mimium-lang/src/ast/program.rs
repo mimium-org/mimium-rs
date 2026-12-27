@@ -181,6 +181,12 @@ fn resolve_external_module(
     let module_filename = format!("{}.mmm", name.as_str());
     let (imported, mut new_errs) =
         resolve_include(file_path.to_str().unwrap(), &module_filename, span);
+    if !new_errs.is_empty() {
+        module_info
+            .use_check
+            .incomplete_modules
+            .insert(mangle_qualified_path(module_prefix));
+    }
     errs.append(&mut new_errs);
 
     // Process imported program with the module prefix
@@ -223,11 +229,136 @@ pub struct ModuleInfo {
     pub type_aliases: TypeAliasMap,
     /// Loaded external modules to avoid duplicate loading when resolving `use` statements
     pub loaded_external_modules: HashSet<Symbol>,
+    /// Records used to report `use` statements that import nothing
+    use_check: UseCheck,
+}
+
+/// A name or a module that a `use` statement refers to.
+#[derive(Clone, Debug)]
+struct UseReference {
+    /// Path as written in the source
+    path: Vec<Symbol>,
+    /// Module in which the `use` statement is written
+    module_prefix: Vec<Symbol>,
+    /// Whether the path is the base of a wildcard import
+    is_wildcard: bool,
+    location: Location,
+}
+
+/// Records for checking `use` statements.
+///
+/// The check runs after all the statements are processed, because modules can
+/// import each other before all of their members are known.
+#[derive(Clone, Debug, Default)]
+struct UseCheck {
+    references: Vec<UseReference>,
+    /// Mangled names of the global variables in modules, whose bindings themselves are not mangled
+    module_variables: HashSet<Symbol>,
+    /// Modules whose members are not fully known because of a load error or a syntax error
+    incomplete_modules: HashSet<Symbol>,
+    /// Pairs of a module and the base path that it re-exports with `pub use base::*`
+    wildcard_reexports: Vec<(Symbol, Symbol)>,
 }
 
 impl ModuleInfo {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Check if the path refers to a module or a type, which can be followed by `::*`.
+    fn namespace_exists(&self, path: &[Symbol]) -> bool {
+        let mangled = mangle_qualified_path(path);
+        self.loaded_external_modules.contains(&mangled)
+            || self.type_declarations.contains_key(&mangled)
+            || self.use_alias_map.contains_key(&mangled)
+    }
+
+    /// Check if the module has a variant constructor of a type declared in it.
+    fn constructor_exists(&self, module: &[Symbol], name: Symbol) -> bool {
+        self.type_declarations.iter().any(|(type_name, decl)| {
+            let (type_module, _) = type_name.as_str().rsplit_once('$').unwrap_or_default();
+            type_module == mangle_qualified_path(module).as_str()
+                && decl.variants.iter().any(|variant| variant.name == name)
+        })
+    }
+
+    /// Check if the path refers to anything that can be imported, regardless of its visibility.
+    /// `visited` holds the paths under search, to stop at cyclic re-exports.
+    fn member_exists(&self, path: &[Symbol], visited: &mut HashSet<Symbol>) -> bool {
+        let mangled = mangle_qualified_path(path);
+        let Some((name, module)) = path.split_last() else {
+            return false;
+        };
+        if !visited.insert(mangled) {
+            return false;
+        }
+        let module_symbol = mangle_qualified_path(module);
+        self.visibility_map.contains_key(&mangled)
+            || self.use_check.module_variables.contains(&mangled)
+            || self.namespace_exists(path)
+            || self.constructor_exists(module, *name)
+            || self
+                .use_check
+                .wildcard_reexports
+                .iter()
+                .filter(|(reexporter, _)| *reexporter == module_symbol)
+                .any(|(_, base)| {
+                    let reexported = base
+                        .as_str()
+                        .split('$')
+                        .map(|segment| segment.to_symbol())
+                        .chain(std::iter::once(*name))
+                        .collect::<Vec<_>>();
+                    self.member_exists(&reexported, visited)
+                })
+    }
+
+    /// Check if the path goes through a module whose members are not fully known.
+    fn is_in_incomplete_module(&self, path: &[Symbol]) -> bool {
+        (1..=path.len()).any(|len| {
+            self.use_check
+                .incomplete_modules
+                .contains(&mangle_qualified_path(&path[..len]))
+        })
+    }
+
+    /// Report the `use` statements that refer to names or modules that do not exist.
+    fn check_use_references(&self) -> Vec<Box<dyn ReportableError>> {
+        self.use_check
+            .references
+            .iter()
+            .filter(|reference| {
+                let relative_path = [&reference.module_prefix[..], &reference.path].concat();
+                ![&reference.path, &relative_path].into_iter().any(|path| {
+                    self.is_in_incomplete_module(path)
+                        || if reference.is_wildcard {
+                            self.namespace_exists(path)
+                        } else {
+                            self.member_exists(path, &mut HashSet::new())
+                        }
+                })
+            })
+            .map(|reference| -> Box<dyn ReportableError> {
+                let (name, module) = reference
+                    .path
+                    .split_last()
+                    .expect("path of a use statement must not be empty");
+                let kind = if reference.is_wildcard {
+                    "Module"
+                } else {
+                    "Member"
+                };
+                let module_path = module
+                    .iter()
+                    .map(|segment| segment.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                Box::new(SimpleError {
+                    message: format!("{kind} \"{name}\" is not found in module \"{module_path}\""),
+                    span: reference.location.clone(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -348,6 +479,10 @@ fn stmts_from_program_with_prefix(
                         .into_iter()
                         .for_each(|name| {
                             module_info
+                                .use_check
+                                .module_variables
+                                .insert(mangle_qualified_name(module_prefix, name));
+                            module_info
                                 .module_context_map
                                 .insert(name, module_prefix.to_vec());
                         });
@@ -456,7 +591,14 @@ fn stmts_from_program_with_prefix(
                     vec![]
                 };
 
-                process_use_statement(&visibility, &path, &target, module_prefix, module_info);
+                process_use_statement(
+                    &visibility,
+                    &path,
+                    &target,
+                    module_prefix,
+                    Location::new(span, file_path.clone()),
+                    module_info,
+                );
                 (!imported_stmts.is_empty()).then_some(imported_stmts)
             }
             ProgramStatement::TypeAlias {
@@ -526,10 +668,18 @@ fn stmts_from_program_with_prefix(
                 }
                 None
             }
-            ProgramStatement::Error => Some(vec![(
-                Statement::Error,
-                Location::new(span, file_path.clone()),
-            )]),
+            ProgramStatement::Error => {
+                if !module_prefix.is_empty() {
+                    module_info
+                        .use_check
+                        .incomplete_modules
+                        .insert(mangle_qualified_path(module_prefix));
+                }
+                Some(vec![(
+                    Statement::Error,
+                    Location::new(span, file_path.clone()),
+                )])
+            }
         };
         if let Some(stmts) = stmts {
             result.extend(stmts);
@@ -597,8 +747,28 @@ fn process_use_statement(
     path: &QualifiedPath,
     target: &UseTarget,
     module_prefix: &[Symbol],
+    location: Location,
     module_info: &mut ModuleInfo,
 ) {
+    let referred_paths = match target {
+        UseTarget::Multiple(names) => names
+            .iter()
+            .map(|name| [&path.segments[..], &[*name]].concat())
+            .collect(),
+        UseTarget::Single | UseTarget::Wildcard => vec![path.segments.clone()],
+    };
+    module_info.use_check.references.extend(
+        referred_paths
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(|path| UseReference {
+                path,
+                module_prefix: module_prefix.to_vec(),
+                is_wildcard: *target == UseTarget::Wildcard,
+                location: location.clone(),
+            }),
+    );
+
     let resolve_use_mangled = |segments: &[Symbol], info: &ModuleInfo| {
         let absolute_mangled = mangle_qualified_path(segments);
         let (resolved, _) =
@@ -665,6 +835,15 @@ fn process_use_statement(
             // Store wildcard import for later resolution
             // The key is the base path (e.g., "foo"), value is the prefix for resolving members
             module_info.wildcard_imports.push(base_mangled.to_symbol());
+            if *visibility == Visibility::Public {
+                // The base can be relative to the module, so both of the paths are recorded.
+                let module = mangle_qualified_path(module_prefix);
+                let relative_base = mangle_qualified_name(module_prefix, base_mangled.to_symbol());
+                module_info
+                    .use_check
+                    .wildcard_reexports
+                    .extend([(module, base_mangled.to_symbol()), (module, relative_base)]);
+            }
 
             // Note: For pub use foo::*, we can't know all exported names at this point.
             // Wildcard re-exports would require a second pass or runtime resolution.
@@ -681,9 +860,76 @@ pub(crate) fn expr_from_program(
     let mut errs = vec![];
     let mut module_info = ModuleInfo::new();
     let stmts = stmts_from_program(program, file_path.clone(), &mut errs, &mut module_info);
+    errs.extend(module_info.check_use_references());
 
     let res = into_then_expr(stmts.as_slice())
         .unwrap_or_else(|| Expr::Block(None).into_id_without_span());
 
     (res, module_info, errs)
+}
+
+#[cfg(test)]
+mod use_check_tests {
+    use super::*;
+    use crate::compiler::parser::parse_program;
+
+    /// Collect the messages of the errors found while modules and `use` statements are resolved.
+    fn resolve_errors(source: &str) -> Vec<String> {
+        let path = PathBuf::from("test.mmm");
+        let (program, _) = parse_program(source, path.clone());
+        let (_, _, errs) = expr_from_program(program, path);
+        errs.iter().map(|err| err.get_message()).collect()
+    }
+
+    #[test]
+    fn missing_member_is_reported_once_at_its_origin() {
+        let errs = resolve_errors(
+            "mod a { pub fn f(){ 1.0 } }\nmod b { pub use a::missing }\nuse b::missing\n",
+        );
+        assert_eq!(errs, ["Member \"missing\" is not found in module \"a\""]);
+    }
+
+    #[test]
+    fn member_defined_after_use_is_found() {
+        let errs = resolve_errors(
+            "mod a {\nmod b {\nuse a::later\npub fn f(){ 1.0 }\n}\npub fn later(){ 7.0 }\n}\n",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn private_import_is_not_a_member() {
+        let errs = resolve_errors(
+            "mod a { pub fn f(){ 1.0 } }\nmod b { use a::f }\nmod c { use a::* }\nuse b::f\nuse c::f\n",
+        );
+        assert_eq!(
+            errs,
+            [
+                "Member \"f\" is not found in module \"b\"",
+                "Member \"f\" is not found in module \"c\""
+            ]
+        );
+    }
+
+    #[test]
+    fn relative_wildcard_reexport_is_found() {
+        let errs = resolve_errors(
+            "mod a {\nmod inner { pub fn f(){ 1.0 } }\npub use inner::*\n}\nuse a::f\nuse a::missing\n",
+        );
+        assert_eq!(errs, ["Member \"missing\" is not found in module \"a\""]);
+    }
+
+    #[test]
+    fn cyclic_wildcard_reexport_terminates() {
+        let errs =
+            resolve_errors("mod a { pub fn f(){ 1.0 }\npub use a::* }\nuse a::f\nuse a::missing\n");
+        assert_eq!(errs, ["Member \"missing\" is not found in module \"a\""]);
+    }
+
+    #[test]
+    fn module_failed_to_load_is_reported_only_once() {
+        let errs = resolve_errors("use no_such_module_file::{a, b}\n");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("not found"), "{errs:?}");
+    }
 }
