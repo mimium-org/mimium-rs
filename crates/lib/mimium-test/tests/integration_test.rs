@@ -481,6 +481,42 @@ fn module_use_private_fail() {
     );
 }
 
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_not_found_fail() {
+    let (_, src) = load_src("module_use_not_found_fail.mmm");
+    let errs = run_error_test("module_use_not_found_fail.mmm", false);
+    let actual = errs
+        .iter()
+        .map(|err| {
+            let (location, _) = err.get_labels().remove(0);
+            (err.get_message(), &src[location.span])
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        (
+            "Member \"nothing\" is not found in module \"osc\"",
+            "use osc::nothing",
+        ),
+        (
+            "Member \"missing\" is not found in module \"osc\"",
+            "use osc::{phasor, missing}",
+        ),
+        (
+            "Module \"nowhere\" is not found in module \"osc\"",
+            "use osc::nowhere::*",
+        ),
+    ]
+    .map(|(message, span)| (message.to_string(), span));
+    assert_eq!(actual, expected);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_existing() {
+    let res = run_file_test_mono("module_use_existing.mmm", 1).unwrap();
+    // scaled(2) + two() + one() = 6 + 2 + 1
+    assert_eq!(res, vec![9.0]);
+}
+
 // #[wasm_bindgen_test(unsupported = test)]
 // fn map_record() {
 //     let res = run_file_test_stereo("map_record.mmm", 1).unwrap();

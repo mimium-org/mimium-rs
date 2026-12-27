@@ -1,0 +1,8 @@
+// Test: importing names that do not exist is an error, even if they are never used
+use osc::nothing
+use osc::{phasor, missing}
+use osc::nowhere::*
+
+fn dsp(){
+    phasor(1.0, 0.0)
+}
