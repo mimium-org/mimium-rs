@@ -1,0 +1,12 @@
+// Test: names imported in a module cannot be used outside of it
+mod one {
+    pub fn foo(){ 1.0 }
+}
+mod a {
+    use one::foo
+    pub fn value(){ foo() }
+}
+
+fn dsp(){
+    foo() + a::value()
+}
