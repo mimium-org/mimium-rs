@@ -11,6 +11,10 @@
 - Leaving out a parameter without a default value, or giving a field twice, in an incomplete record is now a compile error.
 - Importing a name or a module that does not exist, such as `use osc::nothing`, is now a compile error at the `use` statement, even if the name is never used.
 
+### Changed behavior
+
+- `use foo::...` is now a compile error when `foo` is already loaded from a different file with different content. Previously the functions of the file loaded first were used silently. `mod foo` loads a file as a submodule instead.
+
 ## v4.1.5
 
 ### Fixed bugs

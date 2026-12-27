@@ -11,6 +11,7 @@ use crate::interner::{ExprNodeId, Symbol, ToSymbol, TypeNodeId};
 use crate::pattern::TypedId;
 use crate::types::{PType, RecordTypeField, Type};
 use crate::utils::error::{ReportableError, SimpleError};
+use crate::utils::fileloader;
 use crate::utils::metadata::{Location, Span};
 
 use super::StageKind;
@@ -168,6 +169,41 @@ fn mangle_qualified_path(segments: &[Symbol]) -> Symbol {
         .to_symbol()
 }
 
+fn external_module_filename(name: Symbol) -> String {
+    format!("{}.mmm", name.as_str())
+}
+
+/// Report a `use` whose module name is already taken by a different file.
+///
+/// Modules loaded by `use` share one namespace for the whole program. Without this check, a file
+/// that finds its own `util.mmm` would silently get the functions of the `util.mmm` loaded first.
+/// Copies with the same content are accepted.
+fn find_module_conflict(
+    name: Symbol,
+    file_path: &Path,
+    span: Span,
+    module_info: &ModuleInfo,
+) -> Option<Box<dyn ReportableError>> {
+    let loaded_path = module_info
+        .external_module_paths
+        .get(&mangle_qualified_name(&[], name))?;
+    let (content, found_path) =
+        fileloader::load_mmmlibfile(file_path.to_str()?, &external_module_filename(name)).ok()?;
+    if found_path == *loaded_path
+        || fileloader::load(loaded_path.to_str()?).is_ok_and(|loaded| loaded == content)
+    {
+        return None;
+    }
+    Some(Box::new(SimpleError {
+        message: format!(
+            "Module name \"{name}\" is used by two different files: {} is already loaded, but {} was found here. Declare it with `mod {name}` to load it as a submodule of this file",
+            loaded_path.display(),
+            found_path.display(),
+        ),
+        span: Location::new(span, file_path.to_path_buf()),
+    }))
+}
+
 /// Resolve an external file module (`mod foo;` syntax).
 /// Looks for `{name}.mmm` in the same directory as the current file.
 fn resolve_external_module(
@@ -178,14 +214,21 @@ fn resolve_external_module(
     module_prefix: &[Symbol],
     module_info: &mut ModuleInfo,
 ) -> Vec<(Statement, Location)> {
-    let module_filename = format!("{}.mmm", name.as_str());
-    let (imported, mut new_errs) =
-        resolve_include(file_path.to_str().unwrap(), &module_filename, span);
-    if !new_errs.is_empty() {
+    let (imported, mut new_errs) = resolve_include(
+        file_path.to_str().unwrap(),
+        &external_module_filename(name),
+        span,
+    );
+    let module_symbol = mangle_qualified_path(module_prefix);
+    if new_errs.is_empty() {
+        module_info
+            .external_module_paths
+            .insert(module_symbol, imported.resolved_path.clone());
+    } else {
         module_info
             .use_check
             .incomplete_modules
-            .insert(mangle_qualified_path(module_prefix));
+            .insert(module_symbol);
     }
     errs.append(&mut new_errs);
 
@@ -229,6 +272,8 @@ pub struct ModuleInfo {
     pub type_aliases: TypeAliasMap,
     /// Loaded external modules to avoid duplicate loading when resolving `use` statements
     pub loaded_external_modules: HashSet<Symbol>,
+    /// Map from mangled module name to the file it was loaded from
+    pub external_module_paths: HashMap<Symbol, PathBuf>,
     /// Records used to report `use` statements that import nothing
     use_check: UseCheck,
 }
@@ -559,13 +604,22 @@ fn stmts_from_program_with_prefix(
                 let imported_stmts = if let Some(base_module) = path.segments.first().copied() {
                     let local_module_symbol = mangle_qualified_name(module_prefix, base_module);
                     let absolute_module_symbol = mangle_qualified_name(&[], base_module);
-                    if module_info
-                        .loaded_external_modules
-                        .contains(&local_module_symbol)
-                        || module_info
+                    let is_local_submodule = !module_prefix.is_empty()
+                        && module_info
                             .loaded_external_modules
-                            .contains(&absolute_module_symbol)
+                            .contains(&local_module_symbol);
+                    if is_local_submodule {
+                        vec![]
+                    } else if module_info
+                        .loaded_external_modules
+                        .contains(&absolute_module_symbol)
                     {
+                        errs.extend(find_module_conflict(
+                            base_module,
+                            &file_path,
+                            span.clone(),
+                            module_info,
+                        ));
                         vec![]
                     } else {
                         module_info
@@ -931,5 +985,57 @@ mod use_check_tests {
         let errs = resolve_errors("use no_such_module_file::{a, b}\n");
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("not found"), "{errs:?}");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test {
+    use super::*;
+    use crate::compiler::parser::parse_program;
+    use crate::test_utils::create_test_tmp_dir;
+    use std::fs;
+
+    /// Load two modules that refer to their own `conflict_util.mmm`, and return the errors.
+    fn load_two_modules(test_name: &str, import: &str, second_util: &str) -> Vec<String> {
+        let root = create_test_tmp_dir(test_name);
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write("a/conflict_util.mmm", "pub fn value(){ 1.0 }\n");
+        write("b/conflict_util.mmm", second_util);
+        write("a/conflict_a.mmm", import);
+        write("b/conflict_b.mmm", import);
+        let main = "include(\"./a/conflict_a.mmm\")\ninclude(\"./b/conflict_b.mmm\")\n";
+        write("main.mmm", main);
+
+        let main_path = root.join("main.mmm");
+        let (program, parse_errors) = parse_program(main, main_path.clone());
+        assert!(parse_errors.is_empty());
+        let (_, _, errors) = expr_from_program(program, main_path);
+        fs::remove_dir_all(root).unwrap();
+        errors.iter().map(|e| e.get_message()).collect()
+    }
+
+    #[test]
+    fn use_of_different_files_with_one_name_is_an_error() {
+        let errors = load_two_modules(
+            "module_conflict",
+            "use conflict_util::value\n",
+            "pub fn value(){ 20.0 }\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("used by two different files"));
+    }
+
+    #[test]
+    fn use_of_identical_copies_is_accepted() {
+        let errors = load_two_modules(
+            "module_identical_copies",
+            "use conflict_util::value\n",
+            "pub fn value(){ 1.0 }\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
