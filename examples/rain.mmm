@@ -3,6 +3,7 @@ use filter::{lowpass,highpass,bandpass}
 use env::adsr
 use reverb::{freeverb_stereo}
 use osc::phasor
+use drive::sah_auto
 
 #stage(macro)
 fn rain_drop(phase,base_rate,rate_wander,cutoff_base,cutoff_wander,q,amp,release){

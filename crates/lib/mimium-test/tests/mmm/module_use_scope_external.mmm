@@ -1,0 +1,14 @@
+// Test: `use` in this file does not affect the modules in other files
+mod module_use_scope_util {
+    pub fn value(){ 100.0 }
+}
+mod helper {
+    pub fn local_or_imported(){ 100.0 }
+}
+use module_use_scope_util::*
+use helper::local_or_imported
+use module_use_scope_package::{total, shared}
+
+fn dsp(){
+    total() + shared()
+}

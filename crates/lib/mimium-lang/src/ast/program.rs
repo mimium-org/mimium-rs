@@ -11,6 +11,7 @@ use crate::interner::{ExprNodeId, Symbol, ToSymbol, TypeNodeId};
 use crate::pattern::TypedId;
 use crate::types::{PType, RecordTypeField, Type};
 use crate::utils::error::{ReportableError, SimpleError};
+use crate::utils::fileloader;
 use crate::utils::metadata::{Location, Span};
 
 use super::StageKind;
@@ -168,6 +169,41 @@ fn mangle_qualified_path(segments: &[Symbol]) -> Symbol {
         .to_symbol()
 }
 
+fn external_module_filename(name: Symbol) -> String {
+    format!("{}.mmm", name.as_str())
+}
+
+/// Report a `use` whose module name is already taken by a different file.
+///
+/// Modules loaded by `use` share one namespace for the whole program. Without this check, a file
+/// that finds its own `util.mmm` would silently get the functions of the `util.mmm` loaded first.
+/// Copies with the same content are accepted.
+fn find_module_conflict(
+    name: Symbol,
+    file_path: &Path,
+    span: Span,
+    module_info: &ModuleInfo,
+) -> Option<Box<dyn ReportableError>> {
+    let loaded_path = module_info
+        .external_module_paths
+        .get(&mangle_qualified_name(&[], name))?;
+    let (content, found_path) =
+        fileloader::load_mmmlibfile(file_path.to_str()?, &external_module_filename(name)).ok()?;
+    if found_path == *loaded_path
+        || fileloader::load(loaded_path.to_str()?).is_ok_and(|loaded| loaded == content)
+    {
+        return None;
+    }
+    Some(Box::new(SimpleError {
+        message: format!(
+            "Module name \"{name}\" is used by two different files: {} is already loaded, but {} was found here. Declare it with `mod {name}` to load it as a submodule of this file",
+            loaded_path.display(),
+            found_path.display(),
+        ),
+        span: Location::new(span, file_path.to_path_buf()),
+    }))
+}
+
 /// Resolve an external file module (`mod foo;` syntax).
 /// Looks for `{name}.mmm` in the same directory as the current file.
 fn resolve_external_module(
@@ -178,14 +214,21 @@ fn resolve_external_module(
     module_prefix: &[Symbol],
     module_info: &mut ModuleInfo,
 ) -> Vec<(Statement, Location)> {
-    let module_filename = format!("{}.mmm", name.as_str());
-    let (imported, mut new_errs) =
-        resolve_include(file_path.to_str().unwrap(), &module_filename, span);
-    if !new_errs.is_empty() {
+    let (imported, mut new_errs) = resolve_include(
+        file_path.to_str().unwrap(),
+        &external_module_filename(name),
+        span,
+    );
+    let module_symbol = mangle_qualified_path(module_prefix);
+    if new_errs.is_empty() {
+        module_info
+            .external_module_paths
+            .insert(module_symbol, imported.resolved_path.clone());
+    } else {
         module_info
             .use_check
             .incomplete_modules
-            .insert(mangle_qualified_path(module_prefix));
+            .insert(module_symbol);
     }
     errs.append(&mut new_errs);
 
@@ -207,6 +250,26 @@ pub type VisibilityMap = HashMap<Symbol, bool>;
 /// Created from `use` statements, e.g., `use foo::bar` creates `bar -> foo$bar`.
 pub type UseAliasMap = HashMap<Symbol, Symbol>;
 
+/// Wildcard import, e.g., `use foo::*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WildcardImport {
+    /// Mangled name of the module that contains the `use` statement (empty for the root)
+    pub scope: Symbol,
+    /// Mangled name of the module whose members are imported
+    pub base: Symbol,
+    /// Whether the members are also exported from `scope` (`pub use foo::*`)
+    pub is_public: bool,
+}
+
+/// Name found through a `use` statement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImportedName {
+    /// Mangled name that the `use` statement refers to
+    pub imported: Symbol,
+    /// Mangled name of the definition, after following re-exports
+    pub definition: Symbol,
+}
+
 /// Map from mangled function name to its module context (prefix).
 /// Used for relative path resolution within modules.
 pub type ModuleContextMap = HashMap<Symbol, Vec<Symbol>>;
@@ -217,18 +280,27 @@ pub type ModuleContextMap = HashMap<Symbol, Vec<Symbol>>;
 pub struct ModuleInfo {
     /// Map from mangled symbol name to whether it's public (only for module members)
     pub visibility_map: VisibilityMap,
-    /// Map from alias name to mangled name (from use statements)
+    /// Names imported at the root (by alias) and names re-exported by modules with `pub use`
+    /// (by mangled name)
     pub use_alias_map: UseAliasMap,
+    /// Names imported in modules, by the alias mangled with the importing module.
+    /// They are visible only in the module, unlike the ones in `use_alias_map`.
+    pub module_use_alias_map: UseAliasMap,
     /// Map from mangled function name to its module context (for relative path resolution)
     pub module_context_map: ModuleContextMap,
-    /// List of wildcard import base paths (e.g., `use foo::*` stores "foo")
-    pub wildcard_imports: Vec<Symbol>,
+    /// Module context of global variables in modules, whose names are not mangled.
+    /// The key is the type node of the binding, which is unique to each declaration.
+    pub variable_context_map: HashMap<TypeNodeId, Vec<Symbol>>,
+    /// Wildcard imports in the order of the declaration
+    pub wildcard_imports: Vec<WildcardImport>,
     /// Type declarations for user-defined sum types
     pub type_declarations: TypeDeclarationMap,
     /// Type aliases for simple type aliases
     pub type_aliases: TypeAliasMap,
     /// Loaded external modules to avoid duplicate loading when resolving `use` statements
     pub loaded_external_modules: HashSet<Symbol>,
+    /// Map from mangled module name to the file it was loaded from
+    pub external_module_paths: HashMap<Symbol, PathBuf>,
     /// Records used to report `use` statements that import nothing
     use_check: UseCheck,
 }
@@ -256,8 +328,6 @@ struct UseCheck {
     module_variables: HashSet<Symbol>,
     /// Modules whose members are not fully known because of a load error or a syntax error
     incomplete_modules: HashSet<Symbol>,
-    /// Pairs of a module and the base path that it re-exports with `pub use base::*`
-    wildcard_reexports: Vec<(Symbol, Symbol)>,
 }
 
 impl ModuleInfo {
@@ -298,12 +368,12 @@ impl ModuleInfo {
             || self.namespace_exists(path)
             || self.constructor_exists(module, *name)
             || self
-                .use_check
-                .wildcard_reexports
+                .wildcard_imports
                 .iter()
-                .filter(|(reexporter, _)| *reexporter == module_symbol)
-                .any(|(_, base)| {
-                    let reexported = base
+                .filter(|import| import.is_public && import.scope == module_symbol)
+                .any(|import| {
+                    let reexported = import
+                        .base
                         .as_str()
                         .split('$')
                         .map(|segment| segment.to_symbol())
@@ -360,50 +430,229 @@ impl ModuleInfo {
             })
             .collect()
     }
+
+    /// Find the enclosing module that has a submodule named `name`.
+    /// Returns the depth of the module in `context`, or 0 when `name` is not a submodule.
+    fn submodule_depth(&self, context: &[Symbol], name: Symbol) -> usize {
+        (1..=context.len())
+            .rev()
+            .find(|depth| {
+                self.loaded_external_modules
+                    .contains(&mangle_qualified_name(&context[..*depth], name))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Check if the `use` statements of the enclosing module at `depth` apply to `context`.
+    /// They apply to the modules nested in the same file, but not to the ones in other files.
+    fn is_use_in_scope(&self, context: &[Symbol], depth: usize) -> bool {
+        !(depth + 1..=context.len()).any(|inner| {
+            self.external_module_paths
+                .contains_key(&mangle_qualified_path(&context[..inner]))
+        })
+    }
+
+    /// Resolve a simple name through the `use` statements that are visible in `context`.
+    ///
+    /// Inner modules take precedence, and explicit imports take precedence over wildcards.
+    /// The `exists` closure should return `true` if the given mangled name is defined.
+    pub fn resolve_import(
+        &self,
+        context: &[Symbol],
+        name: Symbol,
+        exists: &dyn Fn(Symbol) -> bool,
+    ) -> Option<ImportedName> {
+        (0..=context.len())
+            .rev()
+            .filter(|depth| self.is_use_in_scope(context, *depth))
+            .find_map(|depth| {
+                let scope = mangle_qualified_path(&context[..depth]);
+                let aliases = if depth == 0 {
+                    &self.use_alias_map
+                } else {
+                    &self.module_use_alias_map
+                };
+                aliases
+                    .get(&mangle_qualified_name(&context[..depth], name))
+                    .map(|imported| ImportedName {
+                        imported: *imported,
+                        definition: self.find_definition(*imported, exists).unwrap_or(*imported),
+                    })
+                    .or_else(|| {
+                        self.wildcard_imports
+                            .iter()
+                            .filter(|import| import.scope == scope)
+                            .find_map(|import| {
+                                self.find_public_member(
+                                    import.base,
+                                    name,
+                                    exists,
+                                    &mut HashSet::new(),
+                                )
+                            })
+                            .map(|definition| ImportedName {
+                                imported: definition,
+                                definition,
+                            })
+                    })
+            })
+    }
+
+    /// Follow the re-exports (`pub use`) from a mangled name to its definition.
+    pub fn find_definition(
+        &self,
+        mangled: Symbol,
+        exists: &dyn Fn(Symbol) -> bool,
+    ) -> Option<Symbol> {
+        self.find_definition_unvisited(mangled, exists, &mut HashSet::new())
+    }
+
+    /// `visited` holds the names under search, to stop at cyclic re-exports.
+    fn find_definition_unvisited(
+        &self,
+        mangled: Symbol,
+        exists: &dyn Fn(Symbol) -> bool,
+        visited: &mut HashSet<Symbol>,
+    ) -> Option<Symbol> {
+        if !visited.insert(mangled) {
+            return None;
+        }
+        if exists(mangled) {
+            return Some(mangled);
+        }
+        if let Some(next) = self.use_alias_map.get(&mangled) {
+            return self.find_definition_unvisited(*next, exists, visited);
+        }
+        let (module, name) = mangled.as_str().rsplit_once('$')?;
+        let (module, name) = (module.to_symbol(), name.to_symbol());
+        self.wildcard_imports
+            .iter()
+            .filter(|import| import.is_public && import.scope == module)
+            .find_map(|import| self.find_public_member(import.base, name, exists, visited))
+    }
+
+    fn find_public_member(
+        &self,
+        module: Symbol,
+        name: Symbol,
+        exists: &dyn Fn(Symbol) -> bool,
+        visited: &mut HashSet<Symbol>,
+    ) -> Option<Symbol> {
+        let mangled = if module.as_str().is_empty() {
+            name
+        } else {
+            mangle_qualified_name(&[module], name)
+        };
+        // Names without visibility information are accessible.
+        let is_private = self.visibility_map.get(&mangled) == Some(&false);
+        (!is_private)
+            .then(|| self.find_definition_unvisited(mangled, exists, visited))
+            .flatten()
+    }
+
+    /// Replace the type names in `ty` that refer to module members with their mangled names.
+    /// Other names, such as the ones defined at the root, are left to the type checker.
+    pub fn resolve_type_names(&self, context: &[Symbol], ty: TypeNodeId) -> TypeNodeId {
+        match ty.to_type() {
+            Type::Unknown => ty,
+            Type::TypeAlias(name) => self
+                .resolve_type_name(context, name)
+                .map_or(ty, |resolved| {
+                    Type::TypeAlias(resolved).into_id_with_location(ty.to_loc())
+                }),
+            _ => ty
+                .apply_fn(|inner| self.resolve_type_names(context, inner))
+                .to_type()
+                .into_id_with_location(ty.to_loc()),
+        }
+    }
+
+    fn resolve_type_name(&self, context: &[Symbol], name: Symbol) -> Option<Symbol> {
+        if is_reserved_type_param_name(name) || name.as_str().contains('$') {
+            return None;
+        }
+        let exists = |mangled: Symbol| {
+            self.type_aliases.contains_key(&mangled)
+                || self.type_declarations.contains_key(&mangled)
+        };
+        (1..=context.len())
+            .rev()
+            .map(|depth| mangle_qualified_name(&context[..depth], name))
+            .find(|mangled| exists(*mangled))
+            .or_else(|| {
+                self.resolve_import(context, name, &exists)
+                    .map(|import| import.definition)
+                    .filter(|definition| exists(*definition))
+            })
+    }
+
+    /// Resolve the type names used inside type declarations, in the module of each declaration.
+    fn resolve_declared_types(&self) -> (TypeAliasMap, TypeDeclarationMap) {
+        let context_of = |declared: &Symbol| -> Vec<Symbol> {
+            declared
+                .as_str()
+                .rsplit_once('$')
+                .map(|(module, _)| module.split('$').map(|s| s.to_symbol()).collect())
+                .unwrap_or_default()
+        };
+        let aliases = self
+            .type_aliases
+            .iter()
+            .map(|(name, ty)| (*name, self.resolve_type_names(&context_of(name), *ty)))
+            .collect();
+        let declarations = self
+            .type_declarations
+            .iter()
+            .map(|(name, info)| {
+                let context = context_of(name);
+                let variants = info
+                    .variants
+                    .iter()
+                    .map(|variant| VariantDef {
+                        name: variant.name,
+                        payload: variant
+                            .payload
+                            .map(|ty| self.resolve_type_names(&context, ty)),
+                    })
+                    .collect();
+                let is_recursive = info.is_recursive;
+                (
+                    *name,
+                    TypeDeclInfo {
+                        variants,
+                        is_recursive,
+                    },
+                )
+            })
+            .collect();
+        (aliases, declarations)
+    }
 }
 
-/// Resolve a qualified path, trying relative resolution from current module context.
+/// Resolve a qualified path from the current module context.
 /// Returns `(mangled_name, resolved_path_segments)`.
 ///
-/// For example, if current context is `[outer]` and path is `[inner, secret]`:
-/// 1. First tries `inner$secret` (absolute path)
-/// 2. If not found, tries `outer$inner$secret` (relative path from current module)
+/// Enclosing modules are searched from the innermost one, so that a submodule is preferred to an
+/// unrelated module that another file loaded with the same name. For example, if current context
+/// is `[outer]` and path is `[inner, secret]`:
+/// 1. First tries `outer$inner$secret` (relative path from current module)
+/// 2. If not found, uses `inner$secret` (absolute path)
 ///
 /// The `exists` closure should return `true` if the given mangled name exists in the environment.
 pub fn resolve_qualified_path<F>(
     path_segments: &[Symbol],
-    absolute_mangled: Symbol,
     current_module_context: &[Symbol],
     exists: F,
 ) -> (Symbol, Vec<Symbol>)
 where
-    F: Fn(&Symbol) -> bool,
+    F: Fn(Symbol) -> bool,
 {
-    // First, try the absolute path
-    if exists(&absolute_mangled) {
-        return (absolute_mangled, path_segments.to_vec());
-    }
-
-    // If not found and we have a module context, try relative path
-    if !current_module_context.is_empty() {
-        // Build the relative path: context + path_segments
-        let mut relative_path = current_module_context.to_vec();
-        relative_path.extend(path_segments.iter().copied());
-
-        let relative_mangled = relative_path
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("$")
-            .to_symbol();
-
-        if exists(&relative_mangled) {
-            return (relative_mangled, relative_path);
-        }
-    }
-
-    // Return absolute path if relative resolution failed
-    (absolute_mangled, path_segments.to_vec())
+    (1..=current_module_context.len())
+        .rev()
+        .map(|depth| [&current_module_context[..depth], path_segments].concat())
+        .map(|path| (mangle_qualified_path(&path), path))
+        .find(|(mangled, _)| exists(*mangled))
+        .unwrap_or_else(|| (mangle_qualified_path(path_segments), path_segments.to_vec()))
 }
 
 fn stmts_from_program(
@@ -475,17 +724,18 @@ fn stmts_from_program_with_prefix(
             }
             ProgramStatement::GlobalStatement(statement) => {
                 if !module_prefix.is_empty() {
-                    collect_statement_bindings(&statement)
-                        .into_iter()
-                        .for_each(|name| {
-                            module_info
-                                .use_check
-                                .module_variables
-                                .insert(mangle_qualified_name(module_prefix, name));
-                            module_info
-                                .module_context_map
-                                .insert(name, module_prefix.to_vec());
-                        });
+                    let bindings = collect_statement_bindings(&statement);
+                    module_info.use_check.module_variables.extend(
+                        bindings
+                            .iter()
+                            .flat_map(|(_, names)| names)
+                            .map(|name| mangle_qualified_name(module_prefix, *name)),
+                    );
+                    module_info.variable_context_map.extend(
+                        bindings
+                            .into_iter()
+                            .map(|(ty, _)| (ty, module_prefix.to_vec())),
+                    );
                 }
                 Some(vec![(statement, Location::new(span, file_path.clone()))])
             }
@@ -557,15 +807,19 @@ fn stmts_from_program_with_prefix(
                 target,
             } => {
                 let imported_stmts = if let Some(base_module) = path.segments.first().copied() {
-                    let local_module_symbol = mangle_qualified_name(module_prefix, base_module);
                     let absolute_module_symbol = mangle_qualified_name(&[], base_module);
-                    if module_info
+                    if module_info.submodule_depth(module_prefix, base_module) > 0 {
+                        vec![]
+                    } else if module_info
                         .loaded_external_modules
-                        .contains(&local_module_symbol)
-                        || module_info
-                            .loaded_external_modules
-                            .contains(&absolute_module_symbol)
+                        .contains(&absolute_module_symbol)
                     {
+                        errs.extend(find_module_conflict(
+                            base_module,
+                            &file_path,
+                            span.clone(),
+                            module_info,
+                        ));
                         vec![]
                     } else {
                         module_info
@@ -688,60 +942,53 @@ fn stmts_from_program_with_prefix(
     result
 }
 
-fn collect_pattern_bindings(pat: &crate::pattern::Pattern, out: &mut Vec<Symbol>) {
+fn collect_pattern_bindings(pat: &crate::pattern::Pattern) -> Vec<Symbol> {
     match pat {
-        crate::pattern::Pattern::Single(name) => out.push(*name),
+        crate::pattern::Pattern::Single(name) => vec![*name],
         crate::pattern::Pattern::Tuple(items) => {
-            items.iter().for_each(|p| collect_pattern_bindings(p, out));
+            items.iter().flat_map(collect_pattern_bindings).collect()
         }
-        crate::pattern::Pattern::Record(fields) => {
-            fields
-                .iter()
-                .for_each(|(_, p)| collect_pattern_bindings(p, out));
-        }
-        crate::pattern::Pattern::Placeholder | crate::pattern::Pattern::Error => {}
+        crate::pattern::Pattern::Record(fields) => fields
+            .iter()
+            .flat_map(|(_, item)| collect_pattern_bindings(item))
+            .collect(),
+        crate::pattern::Pattern::Placeholder | crate::pattern::Pattern::Error => vec![],
     }
 }
 
-fn collect_statement_bindings(stmt: &Statement) -> Vec<Symbol> {
+/// Collect the variables bound by a global statement, with the type node of each binding.
+fn collect_statement_bindings(stmt: &Statement) -> Vec<(TypeNodeId, Vec<Symbol>)> {
     match stmt {
         Statement::Let(typed_pat, _) => {
-            let mut symbols = vec![];
-            collect_pattern_bindings(&typed_pat.pat, &mut symbols);
-            symbols
+            vec![(typed_pat.ty, collect_pattern_bindings(&typed_pat.pat))]
         }
-        Statement::LetRec(id, _) => vec![id.id],
+        Statement::LetRec(id, _) => vec![(id.ty, vec![id.id])],
         Statement::Single(expr) => collect_expr_bindings(*expr),
         _ => vec![],
     }
 }
 
-fn collect_expr_bindings(expr: ExprNodeId) -> Vec<Symbol> {
-    match expr.to_expr() {
-        Expr::Let(typed_pat, _body, then_opt) => {
-            let mut symbols = vec![];
-            collect_pattern_bindings(&typed_pat.pat, &mut symbols);
-            if let Some(then) = then_opt {
-                symbols.extend(collect_expr_bindings(then));
-            }
-            symbols
-        }
-        Expr::LetRec(id, _body, then_opt) => {
-            let mut symbols = vec![id.id];
-            if let Some(then) = then_opt {
-                symbols.extend(collect_expr_bindings(then));
-            }
-            symbols
-        }
-        _ => vec![],
-    }
+fn collect_expr_bindings(expr: ExprNodeId) -> Vec<(TypeNodeId, Vec<Symbol>)> {
+    let (binding, then) = match expr.to_expr() {
+        Expr::Let(typed_pat, _body, then) => (
+            (typed_pat.ty, collect_pattern_bindings(&typed_pat.pat)),
+            then,
+        ),
+        Expr::LetRec(id, _body, then) => ((id.ty, vec![id.id]), then),
+        _ => return vec![],
+    };
+    std::iter::once(binding)
+        .chain(then.into_iter().flat_map(collect_expr_bindings))
+        .collect()
 }
 
 /// Process a use statement, registering aliases in module_info.
 /// - Single: `use foo::bar` → alias `bar` → `foo$bar`
 /// - Multiple: `use foo::{a, b}` → alias `a` → `foo$a`, `b` → `foo$b`
 /// - Wildcard: `use foo::*` → import all public members from foo
-/// If visibility is Public, the imported names are re-exported as public.
+///
+/// The imported names are visible only in the module that contains the statement.
+/// If visibility is Public, they are also re-exported as public members of the module.
 fn process_use_statement(
     visibility: &Visibility,
     path: &QualifiedPath,
@@ -769,17 +1016,12 @@ fn process_use_statement(
             }),
     );
 
-    let resolve_use_mangled = |segments: &[Symbol], info: &ModuleInfo| {
-        let absolute_mangled = mangle_qualified_path(segments);
-        let (resolved, _) =
-            resolve_qualified_path(segments, absolute_mangled, module_prefix, |name| {
-                info.visibility_map.contains_key(name)
-                    || info.use_alias_map.contains_key(name)
-                    || info.module_context_map.contains_key(name)
-                    || info.type_aliases.contains_key(name)
-                    || info.type_declarations.contains_key(name)
-            });
-        resolved
+    let module_depth = path
+        .segments
+        .first()
+        .map_or(0, |base| module_info.submodule_depth(module_prefix, *base));
+    let resolve_use_mangled = |segments: &[Symbol]| {
+        mangle_qualified_path(&[&module_prefix[..module_depth], segments].concat())
     };
 
     fn register_alias(
@@ -789,10 +1031,16 @@ fn process_use_statement(
         alias_name: Symbol,
         mangled: Symbol,
     ) {
-        module_info.use_alias_map.insert(alias_name, mangled);
+        let exported_name = mangle_qualified_name(module_prefix, alias_name);
+        if module_prefix.is_empty() {
+            module_info.use_alias_map.insert(alias_name, mangled);
+        } else {
+            module_info
+                .module_use_alias_map
+                .insert(exported_name, mangled);
+        }
 
         if *visibility == Visibility::Public {
-            let exported_name = mangle_qualified_name(module_prefix, alias_name);
             module_info.visibility_map.insert(exported_name, true);
             module_info.use_alias_map.insert(exported_name, mangled);
         }
@@ -802,7 +1050,7 @@ fn process_use_statement(
         UseTarget::Single => {
             // use foo::bar creates an alias: bar -> foo$bar
             if let Some(alias_name) = path.segments.last().copied() {
-                let mangled = resolve_use_mangled(&path.segments, module_info);
+                let mangled = resolve_use_mangled(&path.segments);
                 register_alias(module_info, visibility, module_prefix, alias_name, mangled);
             }
         }
@@ -813,42 +1061,24 @@ fn process_use_statement(
             for name in names {
                 let mut full_path = path.segments.clone();
                 full_path.push(*name);
-                let mangled = resolve_use_mangled(&full_path, module_info);
+                let mangled = resolve_use_mangled(&full_path);
                 register_alias(module_info, visibility, module_prefix, *name, mangled);
             }
         }
         UseTarget::Wildcard => {
-            // use foo::* imports all public members from foo
-            // We need to defer this until we know all the public members
-            // For now, store the base path for later resolution
-            let base_mangled = if path.segments.is_empty() {
+            // The members of foo may not be known yet, so they are looked up when names are resolved.
+            let scope = mangle_qualified_path(module_prefix);
+            let base = if path.segments.is_empty() {
                 // use ::* at module level means import from parent (current prefix)
-                module_prefix
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join("$")
+                scope
             } else {
-                mangle_qualified_path(&path.segments).as_str().to_string()
+                resolve_use_mangled(&path.segments)
             };
-
-            // Store wildcard import for later resolution
-            // The key is the base path (e.g., "foo"), value is the prefix for resolving members
-            module_info.wildcard_imports.push(base_mangled.to_symbol());
-            if *visibility == Visibility::Public {
-                // The base can be relative to the module, so both of the paths are recorded.
-                let module = mangle_qualified_path(module_prefix);
-                let relative_base = mangle_qualified_name(module_prefix, base_mangled.to_symbol());
-                module_info
-                    .use_check
-                    .wildcard_reexports
-                    .extend([(module, base_mangled.to_symbol()), (module, relative_base)]);
-            }
-
-            // Note: For pub use foo::*, we can't know all exported names at this point.
-            // Wildcard re-exports would require a second pass or runtime resolution.
-            // For now, wildcard imports with pub are stored but individual re-exports
-            // need to be resolved later when the symbols are actually accessed.
+            module_info.wildcard_imports.push(WildcardImport {
+                scope,
+                base,
+                is_public: *visibility == Visibility::Public,
+            });
         }
     }
 }
@@ -861,6 +1091,12 @@ pub(crate) fn expr_from_program(
     let mut module_info = ModuleInfo::new();
     let stmts = stmts_from_program(program, file_path.clone(), &mut errs, &mut module_info);
     errs.extend(module_info.check_use_references());
+    let (type_aliases, type_declarations) = module_info.resolve_declared_types();
+    let module_info = ModuleInfo {
+        type_aliases,
+        type_declarations,
+        ..module_info
+    };
 
     let res = into_then_expr(stmts.as_slice())
         .unwrap_or_else(|| Expr::Block(None).into_id_without_span());
@@ -931,5 +1167,57 @@ mod use_check_tests {
         let errs = resolve_errors("use no_such_module_file::{a, b}\n");
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("not found"), "{errs:?}");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test {
+    use super::*;
+    use crate::compiler::parser::parse_program;
+    use crate::test_utils::create_test_tmp_dir;
+    use std::fs;
+
+    /// Load two modules that refer to their own `conflict_util.mmm`, and return the errors.
+    fn load_two_modules(test_name: &str, import: &str, second_util: &str) -> Vec<String> {
+        let root = create_test_tmp_dir(test_name);
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write("a/conflict_util.mmm", "pub fn value(){ 1.0 }\n");
+        write("b/conflict_util.mmm", second_util);
+        write("a/conflict_a.mmm", import);
+        write("b/conflict_b.mmm", import);
+        let main = "include(\"./a/conflict_a.mmm\")\ninclude(\"./b/conflict_b.mmm\")\n";
+        write("main.mmm", main);
+
+        let main_path = root.join("main.mmm");
+        let (program, parse_errors) = parse_program(main, main_path.clone());
+        assert!(parse_errors.is_empty());
+        let (_, _, errors) = expr_from_program(program, main_path);
+        fs::remove_dir_all(root).unwrap();
+        errors.iter().map(|e| e.get_message()).collect()
+    }
+
+    #[test]
+    fn use_of_different_files_with_one_name_is_an_error() {
+        let errors = load_two_modules(
+            "module_conflict",
+            "use conflict_util::value\n",
+            "pub fn value(){ 20.0 }\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("used by two different files"));
+    }
+
+    #[test]
+    fn use_of_identical_copies_is_accepted() {
+        let errors = load_two_modules(
+            "module_identical_copies",
+            "use conflict_util::value\n",
+            "pub fn value(){ 1.0 }\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

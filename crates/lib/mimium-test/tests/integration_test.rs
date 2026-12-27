@@ -482,6 +482,27 @@ fn module_use_private_fail() {
 }
 
 #[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope() {
+    let res = run_file_test_mono("module_use_scope.mmm", 1).unwrap();
+    // functions (1 + 1 + 20) + variables (1 + 20) + types (3 + 4 + 10)
+    assert_eq!(res, vec![60.0]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope_external() {
+    let res = run_file_test_mono("module_use_scope_external.mmm", 1).unwrap();
+    // total (1 + 2) + shared 10
+    assert_eq!(res, vec![13.0]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope_fail() {
+    let errs = run_error_test("module_use_scope_fail.mmm", false);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].get_message().contains("\"foo\" not found"));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
 fn module_use_not_found_fail() {
     let (_, src) = load_src("module_use_not_found_fail.mmm");
     let errs = run_error_test("module_use_not_found_fail.mmm", false);

@@ -1,0 +1,54 @@
+// Test: names imported by `use` are visible only in the module that imports them
+mod one {
+    pub type alias Shape = {width:float}
+    pub fn foo(){ 1.0 }
+    pub fn size(s:Shape){ s.width }
+}
+mod two {
+    pub type alias Shape = {radius:float}
+    pub fn foo(){ 20.0 }
+    pub fn size(s:Shape){ s.radius * 2.0 }
+}
+
+// Explicit imports of different functions with the same name
+mod a {
+    use one::foo
+    pub fn value(){ foo() }
+    // `use` also applies to the modules nested in the same file
+    mod nested {
+        pub fn value(){ foo() }
+    }
+}
+mod b {
+    use two::foo
+    pub fn value(){ foo() }
+}
+
+// Wildcard imports, and global variables with the same name in both modules
+mod c {
+    use one::*
+    let offset = foo()
+    pub fn value(){ offset }
+}
+mod d {
+    use two::*
+    let offset = foo()
+    pub fn value(){ offset }
+}
+
+// Types with the same name
+mod e {
+    use one::Shape
+    pub fn width(s:Shape){ s.width }
+}
+mod f {
+    use two::Shape
+    pub fn radius(s:Shape){ s.radius }
+}
+
+fn dsp(){
+    let functions = a::value() + a::nested::value() + b::value()
+    let variables = c::value() + d::value()
+    let types = e::width({width = 3.0}) + f::radius({radius = 4.0}) + two::size({radius = 5.0})
+    functions + variables + types
+}

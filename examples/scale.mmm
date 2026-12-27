@@ -1,5 +1,5 @@
 use core::*
-use osc::saw
+use osc::{phasor, saw}
 use composition::scale::*
 use drive::sah_auto
 use env::adsr
