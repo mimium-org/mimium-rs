@@ -84,12 +84,9 @@ impl MidiPlugin {
     }
     /// This function is exposed to mimium as "set_midi_port(port:string)".
     /// Until this function is called, MIDI plugin tries to the default device.
-    pub fn set_midi_port(&mut self, vm: &mut vm::Machine) -> vm::ReturnCode {
-        let idx = vm.get_stack(0);
-        let pname = vm.prog.strings[idx as usize].clone();
-
-        self.port_name = Some(pname);
-        0
+    #[mimium_plugin_fn]
+    pub fn set_midi_port(&mut self, port: String) {
+        self.port_name = Some(port);
     }
     /// Macro function for midi_note_mono! that generates unique IDs and returns runtime code
     /// Arguments: channel:float[0-15], default_note:float[0-127], default_velocity:float[0-127]

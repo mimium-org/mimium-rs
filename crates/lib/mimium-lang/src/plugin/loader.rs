@@ -8,6 +8,10 @@
 //!
 //! A plugin library must export the following functions:
 //!
+//! - `mimium_plugin_abi() -> *const c_char`
+//!   Returns the identifier of the plugin ABI, which has to equal [`PLUGIN_ABI`].
+//!   The loader checks it before it calls anything else.
+//!
 //! - `mimium_plugin_metadata() -> *const PluginMetadata`
 //!   Returns plugin name, version, and capabilities.
 //!
@@ -16,6 +20,9 @@
 //!
 //! - `mimium_plugin_destroy(instance: *mut PluginInstance)`
 //!   Destroys a plugin instance.
+//!
+//! - `mimium_plugin_free_buffer(ptr: *mut u8, len: usize)`
+//!   Releases a buffer that a macro function of the plugin returned.
 //!
 //! # Safety
 //!
@@ -30,6 +37,28 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
 use libloading::{Library, Symbol};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::{ffi::RuntimeHandle, vm_ffi::runtime_handle_from_machine};
+
+/// Identifier of the plugin ABI, compared for equality.
+///
+/// Macros and type information still share Rust types whose layout is not
+/// stable, so a plugin has to be built with the same version of mimium-lang and
+/// of the Rust compiler as the host.
+pub const PLUGIN_ABI: &CStr = match CStr::from_bytes_with_nul(
+    concat!(
+        "mimium-",
+        env!("CARGO_PKG_VERSION"),
+        "+rustc-",
+        env!("MIMIUM_RUSTC_VERSION"),
+        "\0"
+    )
+    .as_bytes(),
+) {
+    Ok(abi) => abi,
+    Err(_) => panic!("The plugin ABI contains a null byte"),
+};
 
 // -------------------------------------------------------------------------
 // Plugin interface types
@@ -87,10 +116,8 @@ pub struct PluginInstance {
 ///
 /// Plugin functions receive a mutable reference to the plugin instance and
 /// a RuntimeHandle for accessing arguments and setting return values.
-pub type PluginFunctionFn = unsafe extern "C" fn(
-    instance: *mut PluginInstance,
-    runtime: *mut c_void, // RuntimeHandle as opaque pointer
-) -> i64; // ReturnCode
+pub type PluginFunctionFn =
+    unsafe extern "C" fn(instance: *mut PluginInstance, runtime: *mut RuntimeHandle) -> i64; // ReturnCode
 
 /// Type signature for plugin macro functions.
 ///
@@ -103,6 +130,9 @@ pub type PluginFunctionFn = unsafe extern "C" fn(
 /// - `out_ptr`: Output pointer for the serialized result buffer
 /// - `out_len`: Output length of the serialized result buffer
 /// - Returns: Status code (0 = success, negative = error)
+///
+/// The plugin allocates the result buffer, so the host has to release it with
+/// the plugin's `mimium_plugin_free_buffer`.
 pub type PluginMacroFn = unsafe extern "C" fn(
     instance: *mut c_void,
     args_ptr: *const u8,
@@ -117,6 +147,12 @@ pub type PluginMacroFn = unsafe extern "C" fn(
 
 /// Type of the `mimium_plugin_metadata` export.
 type PluginMetadataFn = unsafe extern "C" fn() -> *const PluginMetadata;
+
+/// Type of the `mimium_plugin_abi` export.
+type PluginAbiFn = unsafe extern "C" fn() -> *const c_char;
+
+/// Type of the `mimium_plugin_free_buffer` export.
+type PluginFreeBufferFn = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 
 /// Type of the `mimium_plugin_create` export.
 type PluginCreateFn = unsafe extern "C" fn() -> *mut PluginInstance;
@@ -185,6 +221,8 @@ pub struct LoadedPlugin {
     instance: *mut PluginInstance,
     /// Destroy function pointer (called on drop).
     destroy_fn: PluginDestroyFn,
+    /// Releases buffers returned by macro functions.
+    free_buffer_fn: PluginFreeBufferFn,
     /// Function lookup function pointer (optional).
     get_function_fn: Option<PluginGetFunctionFn>,
     /// Macro function lookup function pointer (optional).
@@ -324,6 +362,8 @@ pub struct DynPluginMacroInfo {
     instance: *mut PluginInstance,
     /// Macro function pointer
     macro_fn: PluginMacroFn,
+    /// Releases the result buffer of the macro function
+    free_buffer_fn: PluginFreeBufferFn,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -334,18 +374,21 @@ impl DynPluginMacroInfo {
     ///
     /// - `instance` must be a valid pointer to the plugin instance
     /// - `macro_fn` must be a valid function pointer for the macro
-    /// - Both must remain valid for the lifetime of this struct
+    /// - `free_buffer_fn` must release the buffers returned by `macro_fn`
+    /// - All of them must remain valid for the lifetime of this struct
     pub unsafe fn new(
         name: crate::interner::Symbol,
         ty: crate::interner::TypeNodeId,
         instance: *mut PluginInstance,
         macro_fn: PluginMacroFn,
+        free_buffer_fn: PluginFreeBufferFn,
     ) -> Self {
         Self {
             name,
             ty,
             instance,
             macro_fn,
+            free_buffer_fn,
         }
     }
 }
@@ -366,6 +409,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
 
         let instance = self.instance;
         let macro_fn = self.macro_fn;
+        let free_buffer_fn = self.free_buffer_fn;
 
         Rc::new(RefCell::new(
             move |args: &[(crate::interpreter::Value, crate::interner::TypeNodeId)]| {
@@ -425,10 +469,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
                     }
                 };
 
-                // Clean up allocated output buffer
-                unsafe {
-                    let _ = Box::from_raw(std::slice::from_raw_parts_mut(out_ptr, out_len));
-                }
+                unsafe { free_buffer_fn(out_ptr, out_len) };
 
                 result
             },
@@ -497,11 +538,10 @@ impl crate::plugin::MachineFunction for DynPluginFunctionInfo {
 
         Rc::new(RefCell::new(
             move |machine: &mut crate::runtime::vm::Machine| {
+                // SAFETY: `machine` outlives the handle, which is only used in this call.
                 let ret = unsafe {
-                    function_fn(
-                        instance,
-                        machine as *mut crate::runtime::vm::Machine as *mut c_void,
-                    )
+                    let mut handle = runtime_handle_from_machine(machine);
+                    function_fn(instance, &mut handle)
                 };
                 ret as crate::runtime::vm::ReturnCode
             },
@@ -550,6 +590,8 @@ impl PluginLoader {
         let library = unsafe { Library::new(&lib_path) }
             .map_err(|e| PluginLoaderError::LoadFailed(lib_path.clone(), e.to_string()))?;
 
+        check_abi(&library)?;
+
         // Load required symbols
         let metadata_fn: Symbol<PluginMetadataFn> = unsafe {
             library
@@ -567,6 +609,12 @@ impl PluginLoader {
             library
                 .get(b"mimium_plugin_destroy\0")
                 .map_err(|_| PluginLoaderError::MissingSymbol("mimium_plugin_destroy"))?
+        };
+
+        let free_buffer_fn: Symbol<PluginFreeBufferFn> = unsafe {
+            library
+                .get(b"mimium_plugin_free_buffer\0")
+                .map_err(|_| PluginLoaderError::MissingSymbol("mimium_plugin_free_buffer"))?
         };
 
         // Try to load the optional get_function symbol
@@ -612,6 +660,7 @@ impl PluginLoader {
 
         // Copy the destroy function pointer before moving library
         let destroy_fn_ptr = *destroy_fn;
+        let free_buffer_fn_ptr = *free_buffer_fn;
         let get_function_fn_ptr = get_function_fn.as_ref().map(|f| **f);
         let get_macro_fn_ptr = get_macro_fn.as_ref().map(|f| **f);
         let get_type_infos_fn_ptr = get_type_infos_fn.as_ref().map(|f| **f);
@@ -622,6 +671,7 @@ impl PluginLoader {
             metadata,
             instance,
             destroy_fn: destroy_fn_ptr,
+            free_buffer_fn: free_buffer_fn_ptr,
             get_function_fn: get_function_fn_ptr,
             get_macro_fn: get_macro_fn_ptr,
             get_type_infos_fn: get_type_infos_fn_ptr,
@@ -706,7 +756,7 @@ impl PluginLoader {
                         loaded_count += 1;
                     }
                     Err(e) => {
-                        crate::log::warn!("Failed to load plugin {}: {:?}", path.display(), e);
+                        crate::log::warn!("Failed to load plugin {}: {e}", path.display());
                     }
                 }
             }
@@ -801,7 +851,13 @@ impl PluginLoader {
                 if let Some(macro_fn) = macro_fn {
                     let ty = info.ty;
                     let wrapper = unsafe {
-                        DynPluginMacroInfo::new(name_str.to_symbol(), ty, plugin.instance, macro_fn)
+                        DynPluginMacroInfo::new(
+                            name_str.to_symbol(),
+                            ty,
+                            plugin.instance,
+                            macro_fn,
+                            plugin.free_buffer_fn,
+                        )
                     };
 
                     crate::log::info!("Registered dynamic macro: {name_str}");
@@ -889,6 +945,8 @@ pub enum PluginLoaderError {
     LoadFailed(PathBuf, String),
     /// Required symbol not found in the library.
     MissingSymbol(&'static str),
+    /// The plugin was built for another ABI. `None` if it does not state one.
+    IncompatibleAbi(Option<String>),
     /// Plugin metadata is invalid or null.
     InvalidMetadata,
     /// Plugin instance creation failed (returned null).
@@ -908,6 +966,13 @@ impl std::fmt::Display for PluginLoaderError {
                 write!(f, "Failed to load plugin from {}: {}", path.display(), msg)
             }
             Self::MissingSymbol(name) => write!(f, "Missing required symbol: {}", name),
+            Self::IncompatibleAbi(found) => write!(
+                f,
+                "The plugin was built for {}, but this host needs {}. \
+                 Use a plugin built with the same versions of mimium and Rust",
+                found.as_deref().unwrap_or("an unknown plugin ABI"),
+                PLUGIN_ABI.to_string_lossy()
+            ),
             Self::InvalidMetadata => write!(f, "Invalid or null plugin metadata"),
             Self::CreateFailed => write!(f, "Plugin instance creation failed"),
             Self::PluginDirectoryNotFound => write!(f, "Plugin directory not found"),
@@ -924,6 +989,29 @@ impl std::error::Error for PluginLoaderError {}
 // -------------------------------------------------------------------------
 // Helper functions
 // -------------------------------------------------------------------------
+
+/// Check that a library was built for the plugin ABI of this host.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_abi(library: &Library) -> Result<(), PluginLoaderError> {
+    let abi = unsafe { library.get::<PluginAbiFn>(b"mimium_plugin_abi\0") }
+        .ok()
+        .map(|abi_fn| unsafe { abi_fn() })
+        .filter(|abi| !abi.is_null())
+        // SAFETY: The plugin returns a static null-terminated string.
+        .map(|abi| unsafe { CStr::from_ptr(abi) });
+    compare_abi(abi)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_abi(found: Option<&CStr>) -> Result<(), PluginLoaderError> {
+    if found == Some(PLUGIN_ABI) {
+        Ok(())
+    } else {
+        Err(PluginLoaderError::IncompatibleAbi(
+            found.map(|abi| abi.to_string_lossy().into_owned()),
+        ))
+    }
+}
 
 /// Get the standard plugin directory.
 ///
@@ -1002,6 +1090,20 @@ mod tests {
     fn test_loader_creation() {
         let loader = PluginLoader::new();
         assert_eq!(loader.loaded_plugins().len(), 0);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_abi_has_to_match() {
+        assert!(compare_abi(Some(PLUGIN_ABI)).is_ok());
+        assert!(matches!(
+            compare_abi(Some(c"mimium-0.0.0+rustc-1.0.0")),
+            Err(PluginLoaderError::IncompatibleAbi(Some(_)))
+        ));
+        assert!(matches!(
+            compare_abi(None),
+            Err(PluginLoaderError::IncompatibleAbi(None))
+        ));
     }
 
     #[test]

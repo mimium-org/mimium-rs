@@ -109,7 +109,7 @@ The macro generates a companion wrapper method with the same name that has the l
 
 | Position | Supported Types |
 |----------|----------------|
-| Arguments | `f64` |
+| Arguments | `f64`, `String` |
 | Return | `f64`, `(f64, f64)`, `(f64, f64, f64)`, ... , `()` |
 
 ### Step 3: Implement `SystemPlugin`
@@ -361,13 +361,23 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 
 | Export | Purpose |
 |--------|---------|
+| `mimium_plugin_abi` | Returns the identifier of the plugin ABI |
 | `mimium_plugin_metadata` | Returns plugin name, version, and capability flags |
 | `mimium_plugin_create` | Constructs a plugin instance |
 | `mimium_plugin_destroy` | Drops and deallocates the plugin instance |
 | `mimium_plugin_set_interner` | Shares the host's symbol interner across the DLL boundary |
+| `mimium_plugin_free_buffer` | Releases a buffer returned by a macro function |
 | `mimium_plugin_get_function` | Dispatches a runtime function call by name |
 | `mimium_plugin_get_macro` | Dispatches a macro function call by name (bincode-serialized) |
 | `mimium_plugin_get_type_infos` | Returns serialized type information for all exported functions |
+
+### ABI Compatibility
+
+The host loads a plugin only if both have the same ABI identifier. It consists of the versions of `mimium-lang` and of the Rust compiler, because macros and type information still share Rust types without a stable layout. `mimium-cli --print-plugin-abi` prints the identifier of the host.
+
+The identifier does not cover changes of `mimium-lang` within a version. During development, rebuild plugins together with the host.
+
+Runtime functions listed in `mimium_export_plugin!` need `#[mimium_plugin_fn]`. They access the host only through the function table of `RuntimeHandle`.
 
 ### Plugin Discovery
 

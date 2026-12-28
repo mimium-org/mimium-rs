@@ -1,6 +1,6 @@
 //! Compile-time and basic runtime tests for the `mimium_plugin_fn` macro.
 
-use mimium_lang::runtime::vm::{Machine, ReturnCode};
+use mimium_lang::runtime::vm::{Machine, Program, ReturnCode};
 use mimium_plugin_macros::mimium_plugin_fn;
 
 // ---------------------------------------------------------------------------
@@ -58,6 +58,12 @@ impl TestPlugin {
     #[mimium_plugin_fn]
     pub fn set_value(&mut self, x: f64) {
         self.value = x;
+    }
+
+    /// String argument next to a number.
+    #[mimium_plugin_fn]
+    pub fn text_length_plus(&mut self, text: String, x: f64) -> f64 {
+        text.len() as f64 + x
     }
 
     /// No arguments besides self, f64 return.
@@ -119,4 +125,21 @@ fn impl_helpers_preserve_original_logic() {
     assert_eq!(p.__safe_divide_impl(10.0, 3.0), 10.0 / 3.0);
     assert_eq!(p.__safe_divide_impl(10.0, 0.0), 0.0); // early return
     assert_eq!(p.__read_value_impl(), 42.0);
+}
+
+#[test]
+fn test_string_argument() {
+    let program = Program {
+        strings: vec!["other".to_string(), "mimium".to_string()],
+        ..Default::default()
+    };
+    let mut machine = Machine::new(program, std::iter::empty(), std::iter::empty());
+    const STRING_INDEX: u64 = 1;
+    machine.set_stack(0, STRING_INDEX);
+    machine.set_stack(1, Machine::to_value(0.5));
+
+    let ret = TestPlugin::new(0.0).text_length_plus(&mut machine);
+
+    assert_eq!(ret, 1);
+    assert_eq!(Machine::get_as::<f64>(machine.get_stack(0)), 6.5);
 }
