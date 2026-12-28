@@ -13,7 +13,7 @@
 //! method into three:
 //!
 //! 1. A private helper retaining the original signature and body.
-//! 2. A private bridge that reads the arguments and writes the return values
+//! 2. A hidden bridge that reads the arguments and writes the return values
 //!    through a [`RuntimeHandle`](mimium_lang::runtime::ffi::RuntimeHandle).
 //!    Dynamic plugins export this one, because it does not depend on the VM.
 //! 3. A public wrapper with the `(&mut Self, &mut Machine) -> ReturnCode`
@@ -58,7 +58,7 @@ use syn::{Error, FnArg, Ident, ItemFn, Pat, ReturnType, Type, TypeTuple, parse_m
 ///
 /// 1. A private `#[doc(hidden)]` helper named `__{name}_impl` that preserves
 ///    the original signature and body (including early returns).
-/// 2. A `#[doc(hidden)]` bridge named `__{name}_ffi` with the signature
+/// 2. A `#[doc(hidden)]` bridge named `__{name}_ffi` with the same visibility and the signature
 ///    `(&mut self, &mut RuntimeHandle) -> ReturnCode`, which
 ///    [`mimium_export_plugin!`] exports.
 /// 3. A public wrapper keeping the original method name, with the signature
@@ -235,7 +235,7 @@ fn generate_plugin_fn(input: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             #body
 
         #[doc(hidden)]
-        fn #ffi_name(
+        #vis fn #ffi_name(
             &mut self,
             __handle: &mut ::mimium_lang::runtime::ffi::RuntimeHandle,
         ) -> ::mimium_lang::runtime::vm::ReturnCode {

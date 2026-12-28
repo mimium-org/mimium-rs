@@ -1,6 +1,7 @@
 //! Compile-time and basic runtime tests for the `mimium_plugin_fn` macro.
 
 use mimium_lang::runtime::vm::{Machine, Program, ReturnCode};
+use mimium_lang::runtime::vm_ffi::runtime_handle_from_machine;
 use mimium_plugin_macros::mimium_plugin_fn;
 
 // ---------------------------------------------------------------------------
@@ -142,4 +143,30 @@ fn test_string_argument() {
 
     assert_eq!(ret, 1);
     assert_eq!(Machine::get_as::<f64>(machine.get_stack(0)), 6.5);
+}
+
+mod child {
+    use super::mimium_plugin_fn;
+
+    pub struct ChildPlugin;
+
+    impl ChildPlugin {
+        #[mimium_plugin_fn]
+        pub fn double(&mut self, x: f64) -> f64 {
+            x * 2.0
+        }
+    }
+}
+
+/// `mimium_export_plugin!` calls the bridge from another module than the plugin's.
+#[test]
+fn test_bridge_is_as_visible_as_the_method() {
+    let mut machine = Machine::new(Program::default(), std::iter::empty(), std::iter::empty());
+    machine.set_stack(0, Machine::to_value(21.0));
+    let mut handle = unsafe { runtime_handle_from_machine(&mut machine) };
+
+    let ret = child::ChildPlugin.__double_ffi(&mut handle);
+
+    assert_eq!(ret, 1);
+    assert_eq!(Machine::get_as::<f64>(machine.get_stack(0)), 42.0);
 }
