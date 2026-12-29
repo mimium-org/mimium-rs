@@ -1,54 +1,52 @@
 //! Integration tests for dynamic plugin loading.
 
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::env::consts::DLL_EXTENSION;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
-/// Helper function to get the plugin path and ensure it exists.
-/// Returns None if the plugin is not built yet.
-#[cfg(not(target_arch = "wasm32"))]
-fn get_plugin_path(plugin_name: &str) -> Option<PathBuf> {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let base_path = PathBuf::from(manifest_dir);
-    let workspace_root = base_path
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+/// Build the sampler plugin as a shared library, and return its path without extension.
+///
+/// A plugin is built separately, because `cargo test` neither enables the
+/// feature that exports the plugin functions nor tells where the library is.
+fn sampler_plugin_path() -> PathBuf {
+    static PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--package=mimium-symphonia",
+                "--lib",
+                "--features=dynamic-plugin-abi",
+                "--message-format=json-render-diagnostics",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("Failed to run cargo");
+        assert!(output.status.success(), "Failed to build the plugin");
 
-    let plugin_path = workspace_root
-        .join("target")
-        .join("debug")
-        .join(plugin_name);
-
-    #[cfg(target_os = "windows")]
-    let plugin_file = plugin_path.with_extension("dll");
-    #[cfg(target_os = "macos")]
-    let plugin_file = plugin_path.with_extension("dylib");
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let plugin_file = plugin_path.with_extension("so");
-
-    if plugin_file.exists() {
-        Some(plugin_path)
-    } else {
-        eprintln!(
-            "⚠️  Plugin not found at: {}\n   Run 'cargo build --package {}' first",
-            plugin_file.display(),
-            plugin_name
-        );
-        None
-    }
+        String::from_utf8(output.stdout)
+            .expect("cargo printed invalid UTF-8")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["target"]["name"] == "mimium_symphonia")
+            .filter_map(|message| message["filenames"].as_array().cloned())
+            .flatten()
+            .filter_map(|file| file.as_str().map(PathBuf::from))
+            .find(|file| file.extension() == Some(DLL_EXTENSION.as_ref()))
+            .expect("cargo did not report the shared library")
+            .with_extension("")
+    });
+    PATH.clone()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn test_load_sampler_plugin() {
     use mimium_lang::plugin::loader::PluginLoader;
 
-    let Some(plugin_path) = get_plugin_path("mimium_symphonia") else {
-        eprintln!("Skipping test: plugin not built");
-        return;
-    };
+    let plugin_path = sampler_plugin_path();
 
     // Path to the compiled Sampler plugin
     let mut loader = PluginLoader::new();
@@ -79,11 +77,9 @@ fn test_load_sampler_plugin() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn test_load_nonexistent_plugin() {
     use mimium_lang::plugin::loader::PluginLoader;
-    use std::path::PathBuf;
 
     let mut loader = PluginLoader::new();
     let result = loader.load_plugin(PathBuf::from("/nonexistent/path/to/plugin"));
@@ -91,16 +87,13 @@ fn test_load_nonexistent_plugin() {
     assert!(result.is_err(), "Should fail to load nonexistent plugin");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn test_call_plugin_function() {
     use mimium_lang::plugin::loader::PluginLoader;
     use mimium_lang::runtime::vm::{Machine, Program};
+    use mimium_lang::runtime::vm_ffi::runtime_handle_from_machine;
 
-    let Some(plugin_path) = get_plugin_path("mimium_symphonia") else {
-        eprintln!("Skipping test: plugin not built");
-        return;
-    };
+    let plugin_path = sampler_plugin_path();
 
     // Load the plugin
     let mut loader = PluginLoader::new();
@@ -132,10 +125,8 @@ fn test_call_plugin_function() {
 
     // Call the plugin function
     let return_code = unsafe {
-        get_sampler_fn(
-            plugin.instance_ptr(),
-            &mut machine as *mut _ as *mut std::ffi::c_void,
-        )
+        let mut handle = runtime_handle_from_machine(&mut machine);
+        get_sampler_fn(plugin.instance_ptr(), &mut handle)
     };
 
     println!("✓ Called function, return code: {}", return_code);
@@ -149,4 +140,36 @@ fn test_call_plugin_function() {
 
     // Since we didn't load any actual samples, it should return 0.0 (error fallback)
     assert_eq!(result, 0.0, "Should return 0.0 for invalid sample index");
+}
+
+/// The host and the plugin have to assign the same symbol to the same string.
+#[test]
+fn test_plugin_shares_symbols_with_host() {
+    use mimium_lang::interner::ToSymbol;
+    use mimium_lang::plugin::loader::PluginLoader;
+    use mimium_lang::types::Type;
+
+    let plugin_path = sampler_plugin_path();
+    let field = "player".to_symbol();
+
+    let mut loader = PluginLoader::new();
+    loader
+        .load_plugin(&plugin_path)
+        .expect("Failed to load plugin");
+    let sampler = loader
+        .get_type_infos()
+        .into_iter()
+        .find(|info| info.name == "Sampler_mono".to_symbol())
+        .expect("Sampler_mono should be exported");
+
+    let Type::Function { ret, .. } = sampler.ty.to_type() else {
+        panic!("Sampler_mono should be a function");
+    };
+    let Type::Code(record) = ret.to_type() else {
+        panic!("Sampler_mono should return code");
+    };
+    let Type::Record(fields) = record.to_type() else {
+        panic!("The code should evaluate to a record");
+    };
+    assert!(fields.iter().any(|record_field| record_field.key == field));
 }

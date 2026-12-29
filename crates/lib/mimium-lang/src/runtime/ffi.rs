@@ -19,7 +19,7 @@
 //! *   The `extern "C"` calling convention and `#[repr(C)]` layout guarantee
 //!     ABI stability across dynamic libraries and across languages.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 // -------------------------------------------------------------------------
 // Core FFI types
@@ -56,10 +56,12 @@ pub struct RuntimeVTable {
 
     /// Read a string argument at `idx`.
     ///
-    /// Returns a pointer to a null-terminated UTF-8 string that is valid for
+    /// Returns a pointer to UTF-8 text without a terminator, and writes its
+    /// length in bytes to `out_len`.  The host owns the text, which is valid for
     /// the duration of the current plugin call.  Returns null when the index
     /// is out of bounds.
-    pub get_arg_string: unsafe extern "C" fn(rt: *mut c_void, idx: u32) -> *const c_char,
+    pub get_arg_string:
+        unsafe extern "C" fn(rt: *mut c_void, idx: u32, out_len: *mut usize) -> *const u8,
 
     /// Read a raw `u64` argument at position `idx`.
     ///
@@ -125,16 +127,13 @@ impl RuntimeHandle {
     ///
     /// Returns `None` when the vtable function returns a null pointer.
     pub fn get_arg_string(&self, idx: u32) -> Option<String> {
-        let ptr = unsafe { (self.vtable.get_arg_string)(self.runtime_ptr, idx) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { std::ffi::CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        }
+        let mut len = 0;
+        let ptr = unsafe { (self.vtable.get_arg_string)(self.runtime_ptr, idx, &mut len) };
+        (!ptr.is_null()).then(|| {
+            // SAFETY: The host returned `len` bytes that are valid during this call.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        })
     }
 
     /// Read a raw `u64` stack value at position `idx`.

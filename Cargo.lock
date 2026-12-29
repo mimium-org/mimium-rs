@@ -2336,6 +2336,7 @@ dependencies = [
  "log",
  "mimalloc",
  "serde",
+ "serde_json",
  "slotmap",
  "state-tree",
  "string-interner",

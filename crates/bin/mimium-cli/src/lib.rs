@@ -87,6 +87,11 @@ pub struct Args {
     /// Change the behavior of `self` in the code. It this is set to true, `| | {self+1}` will return 0 at t=0, which normally returns 1.
     #[arg(long, default_value_t = false)]
     pub self_init_0: bool,
+
+    /// Print the identifier of the plugin ABI and exit. Dynamic plugins have to
+    /// be built for the same identifier.
+    #[arg(long, default_value_t = false)]
+    pub print_plugin_abi: bool,
 }
 
 impl Args {
@@ -824,7 +829,8 @@ impl FileRunner {
                                             "no state skeleton in compiled module; state migration falls back to a raw copy"
                                         );
                                     }
-                                    match self.prepare_hot_swap_wasm_payload(bytes, skeleton, None) {
+                                    match self.prepare_hot_swap_wasm_payload(bytes, skeleton, None)
+                                    {
                                         Ok(payload) => {
                                             let _ = tx.send(payload);
                                         }
@@ -1284,6 +1290,14 @@ pub fn lib_main() -> Result<(), Box<dyn std::error::Error>> {
     logger::init();
 
     let args = Args::parse();
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.print_plugin_abi {
+        println!(
+            "{}",
+            mimium_lang::plugin::loader::PLUGIN_ABI.to_string_lossy()
+        );
+        return Ok(());
+    }
     let config_path = resolve_config_path(args.config.as_ref())?;
     let cli_config = load_or_create_cli_config(&config_path)?;
 

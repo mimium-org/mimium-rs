@@ -5,9 +5,9 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     fmt::{self, Display},
-    hash::Hash,
+    hash::{BuildHasherDefault, Hash},
     path::PathBuf,
     sync::{
         LazyLock, Mutex,
@@ -30,9 +30,16 @@ slotmap::new_key_type! {
     pub struct TypeKey;
 }
 
+/// Interner whose hashes are the same in the host and in dynamic plugins.
+///
+/// The default hasher of `string_interner` keeps random seeds in a `static`, of
+/// which each dynamic library has its own copy. In an interner shared with a
+/// plugin, it would assign two symbols to the same string.
+type SymbolInterner = StringInterner<StringBackend<usize>, BuildHasherDefault<DefaultHasher>>;
+
 /// Global storages shared during compilation stages.
 pub struct SessionGlobals {
-    pub symbol_interner: StringInterner<StringBackend<usize>>,
+    pub symbol_interner: SymbolInterner,
     pub expr_storage: SlotMap<ExprKey, Expr>,
     pub type_storage: SlotMap<TypeKey, Type>,
     pub loc_storage: BTreeMap<NodeId, Location>,
@@ -93,7 +100,7 @@ impl SessionGlobals {
 
 static SESSION_GLOBALS: LazyLock<Mutex<SessionGlobals>> = LazyLock::new(|| {
     Mutex::new(SessionGlobals {
-        symbol_interner: StringInterner::new(),
+        symbol_interner: SymbolInterner::new(),
         expr_storage: SlotMap::with_key(),
         type_storage: SlotMap::with_key(),
         loc_storage: BTreeMap::new(),

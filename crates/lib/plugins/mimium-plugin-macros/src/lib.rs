@@ -10,15 +10,15 @@
 //!
 //! Plugin authors write methods using normal Rust types (e.g. `f64` arguments
 //! and return values). The [`mimium_plugin_fn`] macro transforms each annotated
-//! method into a pair:
+//! method into three:
 //!
 //! 1. A private helper retaining the original signature and body.
-//! 2. A public wrapper with the `(&mut Self, &mut Machine) -> ReturnCode`
-//!    signature expected by [`SystemPluginFnType`](mimium_lang::plugin::SystemPluginFnType).
-//!
-//! Internally the wrapper creates a [`RuntimeHandle`](mimium_lang::runtime::ffi::RuntimeHandle)
-//! and performs all argument extraction / return-value writing through it,
-//! ensuring that the actual plugin logic is decoupled from the VM implementation.
+//! 2. A hidden bridge that reads the arguments and writes the return values
+//!    through a [`RuntimeHandle`](mimium_lang::runtime::ffi::RuntimeHandle).
+//!    Dynamic plugins export this one, because it does not depend on the VM.
+//! 3. A public wrapper with the `(&mut Self, &mut Machine) -> ReturnCode`
+//!    signature expected by [`SystemPluginFnType`](mimium_lang::plugin::SystemPluginFnType),
+//!    for plugins that are linked statically.
 //!
 //! ## Macro Functions (`mimium_plugin_macro`)
 //!
@@ -58,7 +58,10 @@ use syn::{Error, FnArg, Ident, ItemFn, Pat, ReturnType, Type, TypeTuple, parse_m
 ///
 /// 1. A private `#[doc(hidden)]` helper named `__{name}_impl` that preserves
 ///    the original signature and body (including early returns).
-/// 2. A public wrapper keeping the original method name, with the signature
+/// 2. A `#[doc(hidden)]` bridge named `__{name}_ffi` with the same visibility and the signature
+///    `(&mut self, &mut RuntimeHandle) -> ReturnCode`, which
+///    [`mimium_export_plugin!`] exports.
+/// 3. A public wrapper keeping the original method name, with the signature
 ///    `(&mut self, &mut Machine) -> ReturnCode`.
 ///
 /// # Supported types
@@ -66,6 +69,7 @@ use syn::{Error, FnArg, Ident, ItemFn, Pat, ReturnType, Type, TypeTuple, parse_m
 /// | Position      | Type              | Conversion                                  |
 /// |---------------|-------------------|---------------------------------------------|
 /// | Argument      | `f64`             | `RuntimeHandle::get_arg_f64(N)`             |
+/// | Argument      | `String`          | `RuntimeHandle::get_arg_string(N)`          |
 /// | Return        | `f64`             | `RuntimeHandle::set_return_f64(0, v)`       |
 /// | Return        | `(f64, f64, ...)` | One `set_return_f64` call per element       |
 /// | Return        | `()`              | No stack write, return code 0               |
@@ -100,8 +104,21 @@ struct ParamInfo {
     index: usize,
     /// Variable name extracted from the pattern.
     name: Ident,
-    /// The declared type (validated to be `f64` for now).
+    /// The declared type.
     ty: Box<Type>,
+    kind: ArgKind,
+}
+
+/// Supported argument types, each of which takes one word on the stack.
+#[derive(Clone, Copy)]
+enum ArgKind {
+    Float,
+    String,
+}
+
+/// Name of the generated method that takes a `RuntimeHandle`.
+fn bridge_name(method: &Ident) -> Ident {
+    format_ident!("__{}_ffi", method)
 }
 
 /// Classification of the return type for code generation.
@@ -146,6 +163,7 @@ fn generate_plugin_fn(input: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     // --- code generation ----------------------------------------------------
 
     let impl_name = format_ident!("__{}_impl", fn_name);
+    let ffi_name = bridge_name(fn_name);
 
     // All original parameters including self (for the helper method).
     let all_impl_params = &input.sig.inputs;
@@ -156,8 +174,13 @@ fn generate_plugin_fn(input: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         let name = &p.name;
         let ty = &p.ty;
         let idx = p.index as u32;
-        quote! {
-            let #name: #ty = __handle.get_arg_f64(#idx);
+        match p.kind {
+            ArgKind::Float => quote! {
+                let #name: #ty = __handle.get_arg_f64(#idx);
+            },
+            ArgKind::String => quote! {
+                let #name: #ty = __handle.get_arg_string(#idx).unwrap_or_default();
+            },
         }
     });
 
@@ -211,6 +234,16 @@ fn generate_plugin_fn(input: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         fn #impl_name(#all_impl_params) #original_output
             #body
 
+        #[doc(hidden)]
+        #vis fn #ffi_name(
+            &mut self,
+            __handle: &mut ::mimium_lang::runtime::ffi::RuntimeHandle,
+        ) -> ::mimium_lang::runtime::vm::ReturnCode {
+            #(#arg_extractions)*
+            #result_handling
+            #return_code
+        }
+
         #(#attrs)*
         #vis fn #fn_name(
             &mut self,
@@ -221,9 +254,7 @@ fn generate_plugin_fn(input: &ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             let mut __handle = unsafe {
                 ::mimium_lang::runtime::vm_ffi::runtime_handle_from_machine(__machine)
             };
-            #(#arg_extractions)*
-            #result_handling
-            #return_code
+            self.#ffi_name(&mut __handle)
         }
     })
 }
@@ -267,25 +298,27 @@ fn parse_params(input: &ItemFn) -> syn::Result<Vec<ParamInfo>> {
                     ));
                 }
             };
-            validate_arg_type(&pat_type.ty)?;
+            let kind = classify_arg_type(&pat_type.ty)?;
             let name = extract_ident(&pat_type.pat)?;
             Ok(ParamInfo {
                 index: i,
                 name,
                 ty: pat_type.ty.clone(),
+                kind,
             })
         })
         .collect()
 }
 
-/// Validate that an argument type is currently supported.
-fn validate_arg_type(ty: &Type) -> syn::Result<()> {
+/// Classify an argument type, rejecting unsupported ones.
+fn classify_arg_type(ty: &Type) -> syn::Result<ArgKind> {
     match ty {
-        Type::Path(tp) if tp.path.is_ident("f64") => Ok(()),
+        Type::Path(tp) if tp.path.is_ident("f64") => Ok(ArgKind::Float),
+        Type::Path(tp) if tp.path.is_ident("String") => Ok(ArgKind::String),
         _ => Err(Error::new_spanned(
             ty,
-            "mimium_plugin_fn: only `f64` arguments are currently supported \
-             (String and Closure support is planned)",
+            "mimium_plugin_fn: only `f64` and `String` arguments are currently supported \
+             (Closure support is planned)",
         )),
     }
 }
@@ -475,7 +508,9 @@ fn is_value_type(ty: &Type) -> bool {
 ///
 /// - `mimium_plugin_metadata()` — static metadata export
 /// - `mimium_plugin_create()` — plugin constructor
+/// - `mimium_plugin_abi()` — identifier of the plugin ABI
 /// - `mimium_plugin_set_interner()` — interner sharing
+/// - `mimium_plugin_free_buffer()` — release of buffers returned by macros
 /// - `mimium_plugin_destroy()` — destructor
 /// - `mimium_plugin_get_function()` — runtime function dispatcher
 /// - `mimium_plugin_get_macro()` — macro function dispatcher
@@ -888,18 +923,18 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
     // -- ffi runtime function wrappers
     let ffi_runtime_wrappers = input.runtime_functions.iter().map(|f| {
         let ffi_fn_name = format_ident!("__ffi_{}", f.method_name);
-        let method = &f.method_name;
+        let method = bridge_name(&f.method_name);
         quote! {
             unsafe extern "C" fn #ffi_fn_name(
                 instance: *mut ::mimium_lang::plugin::loader::PluginInstance,
-                runtime: *mut ::std::ffi::c_void,
+                runtime: *mut ::mimium_lang::runtime::ffi::RuntimeHandle,
             ) -> i64 {
                 if instance.is_null() || runtime.is_null() {
                     return 0;
                 }
-                let machine = unsafe { &mut *(runtime as *mut ::mimium_lang::runtime::vm::Machine) };
+                let handle = unsafe { &mut *runtime };
                 let plugin = unsafe { &mut *(instance as *mut #plugin_ty) };
-                plugin.#method(machine)
+                plugin.#method(handle)
             }
         }
     });
@@ -1033,6 +1068,20 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                     (version_cstr, metadata)
                 });
                 metadata
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn mimium_plugin_abi() -> *const c_char {
+                ::mimium_lang::plugin::loader::PLUGIN_ABI.as_ptr()
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn mimium_plugin_free_buffer(ptr: *mut u8, len: usize) {
+                if !ptr.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(::std::ptr::slice_from_raw_parts_mut(ptr, len)));
+                    }
+                }
             }
 
             #[unsafe(no_mangle)]
