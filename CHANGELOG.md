@@ -9,6 +9,7 @@
 - `f({..})` now also works for a function whose only parameter has a default value.
 - Operators and `self` in an incomplete record, such as `f({a = -1.0, ..})`, no longer panic the compiler.
 - Leaving out a parameter without a default value, or giving a field twice, in an incomplete record is now a compile error.
+- The plugins in the release archives, and those installed by `scripts/install_local_artifacts.sh`, have the file names that `mimium-cli` looks for, such as `libmimium_midi.so`. Previously they were never loaded.
 - Importing a name or a module that does not exist, such as `use osc::nothing`, is now a compile error at the `use` statement, even if the name is never used.
 
 ### Changed behavior
