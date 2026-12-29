@@ -63,7 +63,6 @@ crate-type = ["cdylib", "rlib"]   # cdylib for dynamic loading, rlib for static 
 [dependencies]
 mimium-lang = { workspace = true }
 mimium-plugin-macros = { workspace = true }
-bincode = { workspace = true }
 ```
 
 ### Step 1: Define Your Plugin Struct
@@ -365,19 +364,25 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 | `mimium_plugin_metadata` | Returns plugin name, version, and capability flags |
 | `mimium_plugin_create` | Constructs a plugin instance |
 | `mimium_plugin_destroy` | Drops and deallocates the plugin instance |
-| `mimium_plugin_set_interner` | Shares the host's symbol interner across the DLL boundary |
 | `mimium_plugin_free_buffer` | Releases a buffer returned by a macro function |
 | `mimium_plugin_get_function` | Dispatches a runtime function call by name |
-| `mimium_plugin_get_macro` | Dispatches a macro function call by name (bincode-serialized) |
+| `mimium_plugin_get_macro` | Dispatches a macro function call by name (serialized arguments and result) |
 | `mimium_plugin_get_type_infos` | Returns serialized type information for all exported functions |
 
 ### ABI Compatibility
 
-The host loads a plugin only if both have the same ABI identifier. It consists of the versions of `mimium-lang` and of the Rust compiler, because macros and type information still share Rust types without a stable layout. `mimium-cli --print-plugin-abi` prints the identifier of the host.
+The host loads a plugin only if both have the same ABI identifier. It consists of the versions of `mimium-lang` and of the Rust compiler, because the interface is not frozen yet. `mimium-cli --print-plugin-abi` prints the identifier of the host.
 
 The identifier does not cover changes of `mimium-lang` within a version. During development, rebuild plugins together with the host.
 
 Runtime functions listed in `mimium_export_plugin!` need `#[mimium_plugin_fn]`. They access the host only through the function table of `RuntimeHandle`.
+
+### Macros of Dynamic Plugins
+
+The host and a dynamically loaded plugin do not share the interner. Arguments, results and types are serialized (see `mimium_lang::runtime::ffi_serde`), which restricts macros compared to statically linked plugins:
+
+- The returned code can contain only literals, variables, calls, lambdas without default values, tuples, complete records and the empty block. Other expressions are an error.
+- Code received as an argument is opaque. A macro can insert it into the returned code, but not inspect it, and it is valid only during that call.
 
 ### Plugin Discovery
 
@@ -414,7 +419,7 @@ impl MyPlugin {
 
 Use the `cc` crate or `bindgen` in your `build.rs` to compile and link C sources. The `#[mimium_plugin_fn]` wrapper ensures compatibility with both native VM and WASM backends.
 
-Writing a plugin entirely in C (implementing the C ABI exports directly) is possible but discouraged — it requires matching the exact layout of `mimium_plugin_*` functions, handling bincode serialization for macros, and managing the interner manually. The Rust wrapper approach avoids all of these pitfalls.
+Writing a plugin entirely in C (implementing the C ABI exports directly) is possible but discouraged — it requires matching the exact layout of `mimium_plugin_*` functions and handling the serialization for macros. The Rust wrapper approach avoids all of these pitfalls.
 
 ---
 

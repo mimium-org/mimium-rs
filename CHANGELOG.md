@@ -16,6 +16,7 @@
 
 - Dynamic plugins built with another version of mimium or of the Rust compiler are now rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the required version(#220).
 - For plugin authors: runtime functions listed in `mimium_export_plugin!` now need `#[mimium_plugin_fn]`, which also accepts `String` arguments(#220).
+- For plugin authors: macros of dynamic plugins can now return only literals, variables, calls, lambdas, tuples and records, and cannot inspect code that they receive. Types and code are serialized instead of sharing the interner of the host(#220).
 - Names imported by `use` are now visible only in the module that contains the statement, including the modules nested in it in the same file. Previously they were visible in the whole program, so that modules importing different functions with the same name conflicted. Code that relied on names imported by another module, such as `phasor` after only `use drive::*`, needs its own `use`. `pub use` still exports names, now also for `pub use foo::*`.
 - Paths such as `util::f` now refer to a submodule `util` of the current module before a top-level module with the same name.
 - `use foo::...` is now a compile error when `foo` is already loaded from a different file with different content. Previously the functions of the file loaded first were used silently. `mod foo` loads a file as a submodule instead.

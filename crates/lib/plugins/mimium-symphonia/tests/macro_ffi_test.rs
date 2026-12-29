@@ -14,7 +14,7 @@ fn test_basic_serialization() {
         mimium_lang::interpreter::Value,
         mimium_lang::interner::TypeNodeId,
     )> = vec![];
-    let bytes = serialize_macro_args(&args).unwrap();
+    let (bytes, _) = serialize_macro_args(&args).unwrap();
     assert!(!bytes.is_empty() || args.is_empty());
 }
 
@@ -71,11 +71,11 @@ fn test_make_sampler_mono_serialization() {
     )];
 
     // Serialize
-    let bytes = serialize_macro_args(&args).unwrap();
+    let (bytes, _) = serialize_macro_args(&args).unwrap();
     assert!(!bytes.is_empty());
 
     // Deserialize
-    let decoded_args = deserialize_macro_args(&bytes).unwrap();
+    let (decoded_args, _) = deserialize_macro_args(&bytes).unwrap();
     assert_eq!(decoded_args.len(), 1);
 
     match &decoded_args[0].0 {
@@ -108,19 +108,20 @@ fn test_ffi_make_sampler_mono() {
     )];
 
     // Serialize arguments (same as FFI would)
-    let args_bytes = serialize_macro_args(&args).expect("Failed to serialize args");
+    let (args_bytes, host_handles) = serialize_macro_args(&args).expect("Failed to serialize args");
 
     // Deserialize and call method directly (simulates FFI bridge)
-    let decoded_args = deserialize_macro_args(&args_bytes).unwrap();
+    let (decoded_args, handles) = deserialize_macro_args(&args_bytes).unwrap();
     let result = plugin.make_sampler_mono(&decoded_args);
 
     // Serialize and deserialize the result (simulates FFI round-trip).
-    // Value::Code cannot be faithfully serialized (contains ExprNodeId),
-    // so the round-trip result is expected to differ from the original.
-    let result_bytes = serialize_value(&result).expect("Failed to serialize result");
-    assert!(
-        !result_bytes.is_empty(),
-        "Serialized result should be non-empty"
-    );
-    let _result_value = deserialize_value(&result_bytes).expect("Failed to deserialize result");
+    let result_bytes = serialize_value(&result, &handles).expect("Failed to serialize result");
+    let result_value =
+        deserialize_value(&result_bytes, &host_handles).expect("Failed to deserialize result");
+    match (result, result_value) {
+        (Value::Code(original), Value::Code(decoded)) => {
+            assert_eq!(decoded.to_expr(), original.to_expr());
+        }
+        other => panic!("Expected Value::Code, got {other:?}"),
+    }
 }

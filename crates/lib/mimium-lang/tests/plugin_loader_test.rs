@@ -142,9 +142,9 @@ fn test_call_plugin_function() {
     assert_eq!(result, 0.0, "Should return 0.0 for invalid sample index");
 }
 
-/// The host and the plugin have to assign the same symbol to the same string.
+/// Types of a plugin have to use the symbols of the host.
 #[test]
-fn test_plugin_shares_symbols_with_host() {
+fn test_plugin_types_use_host_symbols() {
     use mimium_lang::interner::ToSymbol;
     use mimium_lang::plugin::loader::PluginLoader;
     use mimium_lang::types::Type;
@@ -172,4 +172,41 @@ fn test_plugin_shares_symbols_with_host() {
         panic!("The code should evaluate to a record");
     };
     assert!(fields.iter().any(|record_field| record_field.key == field));
+}
+
+/// Code made by a macro has to be valid in the host's interner.
+#[test]
+fn test_call_plugin_macro() {
+    use mimium_lang::ast::Expr;
+    use mimium_lang::interner::ToSymbol;
+    use mimium_lang::interpreter::Value;
+    use mimium_lang::plugin::loader::PluginLoader;
+    use mimium_lang::types::{PType, Type};
+
+    let mut loader = PluginLoader::new();
+    loader
+        .load_plugin(sampler_plugin_path())
+        .expect("Failed to load plugin");
+    let (_, _, sampler) = loader
+        .get_macro_functions()
+        .into_iter()
+        .find(|(name, _, _)| *name == "Sampler_mono".to_symbol())
+        .expect("Sampler_mono should be exported");
+
+    // The macro returns a silent player if the file does not exist.
+    let args = [(
+        Value::String("nonexistent.wav".to_symbol()),
+        Type::Primitive(PType::String).into_id(),
+    )];
+    let result = sampler.get_fn().borrow()(&args);
+
+    let Value::Code(code) = result else {
+        panic!("Expected code, got {result:?}");
+    };
+    let Expr::RecordLiteral(fields) = code.to_expr() else {
+        panic!("Expected a record, got {:?}", code.to_expr());
+    };
+    let names: Vec<_> = fields.iter().map(|field| field.name).collect();
+    assert_eq!(names, ["length".to_symbol(), "player".to_symbol()]);
+    assert!(matches!(fields[1].expr.to_expr(), Expr::Lambda(..)));
 }

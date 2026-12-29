@@ -43,9 +43,9 @@ use crate::runtime::{ffi::RuntimeHandle, vm_ffi::runtime_handle_from_machine};
 
 /// Identifier of the plugin ABI, compared for equality.
 ///
-/// Macros and type information still share Rust types whose layout is not
-/// stable, so a plugin has to be built with the same version of mimium-lang and
-/// of the Rust compiler as the host.
+/// Only `repr(C)` types and serialized data cross the boundary, but the interface
+/// is not frozen yet. Until then, a plugin has to be built with the same version
+/// of mimium-lang and of the Rust compiler as the host.
 pub const PLUGIN_ABI: &CStr = match CStr::from_bytes_with_nul(
     concat!(
         "mimium-",
@@ -125,7 +125,7 @@ pub type PluginFunctionFn =
 /// arguments and return a serialized result. The signature is:
 ///
 /// - `instance`: Mutable pointer to the plugin instance
-/// - `args_ptr`: Pointer to serialized arguments (bincode-encoded `Vec<(Value, TypeNodeId)>`)
+/// - `args_ptr`: Pointer to serialized arguments (see [`ffi_serde`](crate::runtime::ffi_serde))
 /// - `args_len`: Length of the serialized arguments buffer
 /// - `out_ptr`: Output pointer for the serialized result buffer
 /// - `out_len`: Output length of the serialized result buffer
@@ -160,12 +160,6 @@ type PluginCreateFn = unsafe extern "C" fn() -> *mut PluginInstance;
 /// Type of the `mimium_plugin_destroy` export.
 type PluginDestroyFn = unsafe extern "C" fn(instance: *mut PluginInstance);
 
-/// Type of the `mimium_plugin_set_interner` export.
-///
-/// Shares the host's session globals with the plugin so that interned IDs
-/// (TypeNodeId, ExprNodeId, Symbol) are valid across the DLL boundary.
-type PluginSetInternerFn = unsafe extern "C" fn(globals_ptr: *const std::ffi::c_void);
-
 /// Type of the `mimium_plugin_get_function` export.
 ///
 /// Returns a function pointer for the named plugin function, or null if not found.
@@ -184,7 +178,7 @@ type PluginGetMacroFn = unsafe extern "C" fn(name: *const c_char) -> Option<Plug
 pub struct FfiTypeInfo {
     /// Function/macro name (null-terminated UTF-8).
     pub name: *const c_char,
-    /// Serialized type (bincode-encoded TypeNodeId).
+    /// Serialized type (see [`ffi_serde`](crate::runtime::ffi_serde)).
     pub type_data: *const u8,
     /// Length of serialized type data.
     pub type_len: usize,
@@ -276,8 +270,9 @@ impl LoadedPlugin {
     ///
     /// Returns a vector of type information if the plugin supports it.
     pub fn get_type_infos(&self) -> Option<Vec<crate::plugin::ExtFunTypeInfo>> {
-        use crate::interner::{ToSymbol, TypeNodeId};
+        use crate::interner::ToSymbol;
         use crate::plugin::{EvalStage, ExtFunTypeInfo};
+        use crate::runtime::ffi_serde::deserialize_type;
 
         let get_fn = self.get_type_infos_fn?;
         let mut len: usize = 0;
@@ -301,10 +296,10 @@ impl LoadedPlugin {
 
             // Deserialize type data
             let type_slice = unsafe { std::slice::from_raw_parts(info.type_data, info.type_len) };
-            let ty: TypeNodeId = match bincode::deserialize(type_slice) {
+            let ty = match deserialize_type(type_slice) {
                 Ok(t) => t,
                 Err(e) => {
-                    crate::log::warn!("Failed to deserialize type for {name_str}: {e:?}");
+                    crate::log::warn!("Failed to deserialize type for {name_str}: {e}");
                     continue;
                 }
             };
@@ -416,7 +411,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
                 use crate::runtime::ffi_serde::{deserialize_value, serialize_macro_args};
 
                 // Serialize arguments
-                let args_bytes = match serialize_macro_args(args) {
+                let (args_bytes, handles) = match serialize_macro_args(args) {
                     Ok(b) => b,
                     Err(e) => {
                         crate::log::error!("Failed to serialize macro arguments: {e}");
@@ -459,7 +454,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
 
                 // Deserialize result
                 let out_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
-                let result = match deserialize_value(out_bytes) {
+                let result = match deserialize_value(out_bytes, &handles) {
                     Ok(v) => v,
                     Err(e) => {
                         crate::log::error!("Failed to deserialize macro result: {e}");
@@ -635,22 +630,6 @@ impl PluginLoader {
             return Err(PluginLoaderError::InvalidMetadata);
         }
         let metadata = unsafe { (*metadata_ptr).clone() };
-
-        // Share the host's interner with the plugin.
-        // This must happen before create_fn or any other call that may touch
-        // the interner (type construction, symbol interning, etc.).
-        let set_interner_fn: Option<Symbol<PluginSetInternerFn>> =
-            unsafe { library.get(b"mimium_plugin_set_interner\0").ok() };
-        if let Some(set_interner) = &set_interner_fn {
-            let host_globals = crate::interner::get_session_globals_ptr();
-            unsafe { set_interner(host_globals) };
-            crate::log::debug!("Shared host interner with plugin");
-        } else {
-            crate::log::warn!(
-                "Plugin does not export mimium_plugin_set_interner; \
-                 interned IDs may be invalid across the DLL boundary"
-            );
-        }
 
         // Create instance
         let instance = unsafe { create_fn() };

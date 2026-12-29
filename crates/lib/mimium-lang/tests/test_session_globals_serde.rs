@@ -10,7 +10,7 @@ use mimium_lang::types::{PType, Type};
 fn test_01_empty_serialization() {
     println!("[TEST 1] Empty serialization");
     let args: Vec<(Value, mimium_lang::interner::TypeNodeId)> = vec![];
-    let bytes = serialize_macro_args(&args).unwrap();
+    let (bytes, _) = serialize_macro_args(&args).unwrap();
     println!("[TEST 1] Success: {} bytes", bytes.len());
 }
 
@@ -54,7 +54,7 @@ fn test_05_serialize_value_with_symbol() {
     let args = vec![(value, ty_id)];
 
     println!("[TEST 5] Step 5: Calling serialize_macro_args");
-    let bytes = serialize_macro_args(&args).unwrap();
+    let (bytes, _) = serialize_macro_args(&args).unwrap();
 
     println!("[TEST 5] Success: {} bytes", bytes.len());
 }
@@ -68,10 +68,10 @@ fn test_06_deserialize_value_with_symbol() {
     let ty_id = Type::Primitive(PType::String).into_id();
     let value = Value::String(sym);
     let args = vec![(value, ty_id)];
-    let bytes = serialize_macro_args(&args).unwrap();
+    let (bytes, _) = serialize_macro_args(&args).unwrap();
 
     println!("[TEST 6] Serialized, now deserializing");
-    let decoded = deserialize_macro_args(&bytes).unwrap();
+    let (decoded, _) = deserialize_macro_args(&bytes).unwrap();
 
     println!("[TEST 6] Success: {} args decoded", decoded.len());
 }

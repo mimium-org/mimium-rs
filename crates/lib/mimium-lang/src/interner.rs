@@ -5,14 +5,11 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::BTreeMap,
     fmt::{self, Display},
-    hash::{BuildHasherDefault, Hash},
+    hash::Hash,
     path::PathBuf,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicPtr, Ordering},
-    },
+    sync::{LazyLock, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
@@ -30,16 +27,9 @@ slotmap::new_key_type! {
     pub struct TypeKey;
 }
 
-/// Interner whose hashes are the same in the host and in dynamic plugins.
-///
-/// The default hasher of `string_interner` keeps random seeds in a `static`, of
-/// which each dynamic library has its own copy. In an interner shared with a
-/// plugin, it would assign two symbols to the same string.
-type SymbolInterner = StringInterner<StringBackend<usize>, BuildHasherDefault<DefaultHasher>>;
-
 /// Global storages shared during compilation stages.
 pub struct SessionGlobals {
-    pub symbol_interner: SymbolInterner,
+    pub symbol_interner: StringInterner<StringBackend<usize>>,
     pub expr_storage: SlotMap<ExprKey, Expr>,
     pub type_storage: SlotMap<TypeKey, Type>,
     pub loc_storage: BTreeMap<NodeId, Location>,
@@ -100,57 +90,18 @@ impl SessionGlobals {
 
 static SESSION_GLOBALS: LazyLock<Mutex<SessionGlobals>> = LazyLock::new(|| {
     Mutex::new(SessionGlobals {
-        symbol_interner: SymbolInterner::new(),
+        symbol_interner: StringInterner::new(),
         expr_storage: SlotMap::with_key(),
         type_storage: SlotMap::with_key(),
         loc_storage: BTreeMap::new(),
     })
 });
 
-/// Pointer to an external `Mutex<SessionGlobals>` for dynamic plugin support.
-///
-/// When a plugin DLL is loaded, the host passes a pointer to its own
-/// `SESSION_GLOBALS` so the DLL shares the same interner. This avoids the
-/// problem of interned IDs (TypeNodeId, ExprNodeId, Symbol) being invalid
-/// across DLL boundaries.
-static EXTERNAL_SESSION_GLOBALS: AtomicPtr<Mutex<SessionGlobals>> =
-    AtomicPtr::new(std::ptr::null_mut());
-
-/// Get a pointer to the host's session globals for sharing with plugins.
-///
-/// The returned pointer is valid for the lifetime of the program.
-pub fn get_session_globals_ptr() -> *const std::ffi::c_void {
-    &*SESSION_GLOBALS as *const Mutex<SessionGlobals> as *const std::ffi::c_void
-}
-
-/// Direct the current process to use an external session globals instance.
-///
-/// After this call, all interner operations (`with_session_globals`, `to_symbol`,
-/// `into_id`, etc.) will use the provided mutex instead of the local copy.
-/// This is intended for dynamic plugins (cdylib) that need to share the host
-/// process's interner.
-///
-/// # Safety
-///
-/// The pointed-to `Mutex<SessionGlobals>` must remain valid for as long as
-/// this module is in use. In practice, the host's `SESSION_GLOBALS` lives for
-/// the entire program execution.
-pub unsafe fn set_external_session_globals(ptr: *const std::ffi::c_void) {
-    EXTERNAL_SESSION_GLOBALS.store(ptr as *mut Mutex<SessionGlobals>, Ordering::Release);
-}
-
 pub fn with_session_globals<R, F>(f: F) -> R
 where
     F: FnOnce(&mut SessionGlobals) -> R,
 {
-    let external = EXTERNAL_SESSION_GLOBALS.load(Ordering::Acquire);
-    let mutex: &Mutex<SessionGlobals> = if !external.is_null() {
-        // SAFETY: set_external_session_globals guarantees the pointer is valid.
-        unsafe { &*external }
-    } else {
-        &SESSION_GLOBALS
-    };
-    if let Ok(mut guard) = mutex.lock() {
+    if let Ok(mut guard) = SESSION_GLOBALS.lock() {
         f(&mut guard)
     } else {
         panic!("Failed to acquire lock on SESSION_GLOBALS");
