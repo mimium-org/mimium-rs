@@ -1,0 +1,352 @@
+{
+  "messages": {
+    "macro arguments": {
+      "TUPLE": [
+        "U32",
+        {
+          "SEQ": {
+            "TUPLE": [
+              {
+                "TYPENAME": "FfiValue"
+              },
+              {
+                "TYPENAME": "PortableType"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "macro result": {
+      "TUPLE": [
+        "U32",
+        {
+          "TYPENAME": "FfiValue"
+        }
+      ]
+    },
+    "type": {
+      "TUPLE": [
+        "U32",
+        {
+          "TYPENAME": "PortableType"
+        }
+      ]
+    }
+  },
+  "types": {
+    "FfiExpr": {
+      "ENUM": {
+        "0": {
+          "Handle": {
+            "NEWTYPE": "U64"
+          }
+        },
+        "1": {
+          "Unit": "UNIT"
+        },
+        "10": {
+          "Tuple": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TYPENAME": "FfiExpr"
+              }
+            }
+          }
+        },
+        "11": {
+          "Record": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TUPLE": [
+                  "STR",
+                  {
+                    "TYPENAME": "FfiExpr"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "2": {
+          "Float": {
+            "NEWTYPE": "F64"
+          }
+        },
+        "3": {
+          "Int": {
+            "NEWTYPE": "I64"
+          }
+        },
+        "4": {
+          "String": {
+            "NEWTYPE": "STR"
+          }
+        },
+        "5": {
+          "Now": "UNIT"
+        },
+        "6": {
+          "SampleRate": "UNIT"
+        },
+        "7": {
+          "Var": {
+            "NEWTYPE": "STR"
+          }
+        },
+        "8": {
+          "Apply": {
+            "TUPLE": [
+              {
+                "TYPENAME": "FfiExpr"
+              },
+              {
+                "SEQ": {
+                  "TYPENAME": "FfiExpr"
+                }
+              }
+            ]
+          }
+        },
+        "9": {
+          "Lambda": {
+            "TUPLE": [
+              {
+                "SEQ": {
+                  "TYPENAME": "FfiParam"
+                }
+              },
+              {
+                "OPTION": {
+                  "TYPENAME": "PortableType"
+                }
+              },
+              {
+                "TYPENAME": "FfiExpr"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "FfiParam": {
+      "STRUCT": [
+        {
+          "name": "STR"
+        },
+        {
+          "ty": {
+            "TYPENAME": "PortableType"
+          }
+        }
+      ]
+    },
+    "FfiValue": {
+      "ENUM": {
+        "0": {
+          "ErrorV": "UNIT"
+        },
+        "1": {
+          "Unit": "UNIT"
+        },
+        "2": {
+          "Number": {
+            "NEWTYPE": "F64"
+          }
+        },
+        "3": {
+          "String": {
+            "NEWTYPE": "STR"
+          }
+        },
+        "4": {
+          "Array": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TYPENAME": "FfiValue"
+              }
+            }
+          }
+        },
+        "5": {
+          "Tuple": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TYPENAME": "FfiValue"
+              }
+            }
+          }
+        },
+        "6": {
+          "Record": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TUPLE": [
+                  "STR",
+                  {
+                    "TYPENAME": "FfiValue"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "7": {
+          "Code": {
+            "NEWTYPE": {
+              "TYPENAME": "FfiExpr"
+            }
+          }
+        },
+        "8": {
+          "TaggedUnion": {
+            "TUPLE": [
+              "U64",
+              {
+                "TYPENAME": "FfiValue"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "PType": {
+      "ENUM": {
+        "0": {
+          "Unit": "UNIT"
+        },
+        "1": {
+          "Int": "UNIT"
+        },
+        "2": {
+          "Numeric": "UNIT"
+        },
+        "3": {
+          "String": "UNIT"
+        }
+      }
+    },
+    "PortableType": {
+      "ENUM": {
+        "0": {
+          "Primitive": {
+            "NEWTYPE": {
+              "TYPENAME": "PType"
+            }
+          }
+        },
+        "1": {
+          "Array": {
+            "NEWTYPE": {
+              "TYPENAME": "PortableType"
+            }
+          }
+        },
+        "10": {
+          "TypeScheme": {
+            "NEWTYPE": "U64"
+          }
+        },
+        "11": {
+          "TypeAlias": {
+            "NEWTYPE": "STR"
+          }
+        },
+        "12": {
+          "Any": "UNIT"
+        },
+        "13": {
+          "Failure": "UNIT"
+        },
+        "14": {
+          "Unknown": "UNIT"
+        },
+        "2": {
+          "Tuple": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TYPENAME": "PortableType"
+              }
+            }
+          }
+        },
+        "3": {
+          "Record": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TUPLE": [
+                  "STR",
+                  {
+                    "TYPENAME": "PortableType"
+                  },
+                  "BOOL"
+                ]
+              }
+            }
+          }
+        },
+        "4": {
+          "Function": {
+            "TUPLE": [
+              {
+                "TYPENAME": "PortableType"
+              },
+              {
+                "TYPENAME": "PortableType"
+              }
+            ]
+          }
+        },
+        "5": {
+          "Ref": {
+            "NEWTYPE": {
+              "TYPENAME": "PortableType"
+            }
+          }
+        },
+        "6": {
+          "Code": {
+            "NEWTYPE": {
+              "TYPENAME": "PortableType"
+            }
+          }
+        },
+        "7": {
+          "Union": {
+            "NEWTYPE": {
+              "SEQ": {
+                "TYPENAME": "PortableType"
+              }
+            }
+          }
+        },
+        "8": {
+          "UserSum": {
+            "TUPLE": [
+              "STR",
+              {
+                "SEQ": {
+                  "TUPLE": [
+                    "STR",
+                    {
+                      "OPTION": {
+                        "TYPENAME": "PortableType"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "9": {
+          "Boxed": {
+            "NEWTYPE": {
+              "TYPENAME": "PortableType"
+            }
+          }
+        }
+      }
+    }
+  }
+}

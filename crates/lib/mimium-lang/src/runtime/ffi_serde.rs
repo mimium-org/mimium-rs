@@ -494,100 +494,48 @@ mod tests {
         assert!(err.contains("version"));
     }
 
-    /// The format is part of the plugin ABI. If this fails, the change breaks existing
-    /// plugins. See [`SCHEMA_VERSION`].
+    /// Compares the format, as derived from the type definitions, with the file of the
+    /// current ABI.
+    ///
+    /// To add a variant at the end of an enum, run the test with `MIMIUM_UPDATE_PLUGIN_ABI=1`
+    /// and check that the file only gained lines. Any other change needs a new ABI number.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_format_is_frozen() {
-        fn hex(data: &impl Serialize) -> String {
-            let bytes = encode(data).unwrap();
-            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        use serde_reflection::{Samples, Tracer, TracerConfig};
+
+        fn trace<T: DeserializeOwned>(tracer: &mut Tracer) -> serde_reflection::Format {
+            let (format, _) = tracer.trace_type::<T>(&Samples::new()).unwrap();
+            format
         }
-        let text = |s: &str| s.to_string();
-        let unit = || Box::new(PortableType::Primitive(PType::Unit));
+        let mut tracer = Tracer::new(TracerConfig::default());
+        // Each enum has to be traced on its own, the inner ones first.
+        trace::<PType>(&mut tracer);
+        trace::<PortableType>(&mut tracer);
+        trace::<FfiExpr>(&mut tracer);
+        trace::<FfiValue>(&mut tracer);
+        let messages = serde_json::json!({
+            "type": trace::<(u32, FfiType)>(&mut tracer),
+            "macro arguments": trace::<(u32, Vec<(FfiValue, FfiType)>)>(&mut tracer),
+            "macro result": trace::<(u32, FfiValue)>(&mut tracer),
+        });
+        // This also checks that all variants were visited.
+        let types = tracer.registry().unwrap();
+        let format = serde_json::json!({ "messages": messages, "types": types });
+        let format = serde_json::to_string_pretty(&format).unwrap() + "\n";
 
-        let types = vec![
-            PortableType::Primitive(PType::Unit),
-            PortableType::Primitive(PType::Int),
-            PortableType::Primitive(PType::Numeric),
-            PortableType::Primitive(PType::String),
-            PortableType::Array(unit()),
-            PortableType::Tuple(vec![*unit()]),
-            PortableType::Record(vec![(text("k"), *unit(), true)]),
-            PortableType::Function(unit(), unit()),
-            PortableType::Ref(unit()),
-            PortableType::Code(unit()),
-            PortableType::Union(vec![*unit()]),
-            PortableType::UserSum(
-                text("S"),
-                vec![(text("A"), None), (text("B"), Some(*unit()))],
-            ),
-            PortableType::Boxed(unit()),
-            PortableType::TypeScheme(1),
-            PortableType::TypeAlias(text("T")),
-            PortableType::Any,
-            PortableType::Failure,
-            PortableType::Unknown,
-        ];
-        assert_eq!(
-            hex(&types),
-            "\
-             010000001200000000000000000000000000000000000000010000000000000002000000\
-             000000000300000001000000000000000000000002000000010000000000000000000000\
-             0000000003000000010000000000000001000000000000006b0000000000000000010400\
-             000000000000000000000000000000000000050000000000000000000000060000000000\
-             000000000000070000000100000000000000000000000000000008000000010000000000\
-             000053020000000000000001000000000000004100010000000000000042010000000000\
-             0000000900000000000000000000000a00000001000000000000000b0000000100000000\
-             000000540c0000000d0000000e000000"
-        );
-
-        let param = FfiParam {
-            name: text("p"),
-            ty: FfiType(*unit()),
-        };
-        let exprs = vec![
-            FfiExpr::Handle(1),
-            FfiExpr::Unit,
-            FfiExpr::Float(0.5),
-            FfiExpr::Int(-1),
-            FfiExpr::String(text("s")),
-            FfiExpr::Now,
-            FfiExpr::SampleRate,
-            FfiExpr::Var(text("v")),
-            FfiExpr::Apply(Box::new(FfiExpr::Unit), vec![FfiExpr::Unit]),
-            FfiExpr::Lambda(vec![param], Some(FfiType(*unit())), Box::new(FfiExpr::Unit)),
-            FfiExpr::Tuple(vec![FfiExpr::Unit]),
-            FfiExpr::Record(vec![(text("k"), FfiExpr::Unit)]),
-        ];
-        assert_eq!(
-            hex(&exprs),
-            "\
-             010000000c00000000000000000000000100000000000000010000000200000000000000\
-             0000e03f03000000ffffffffffffffff0400000001000000000000007305000000060000\
-             000700000001000000000000007608000000010000000100000000000000010000000900\
-             000001000000000000000100000000000000700000000000000000010000000000000000\
-             010000000a0000000100000000000000010000000b000000010000000000000001000000\
-             000000006b01000000"
-        );
-
-        let values = vec![
-            FfiValue::ErrorV,
-            FfiValue::Unit,
-            FfiValue::Number(0.5),
-            FfiValue::String(text("s")),
-            FfiValue::Array(vec![FfiValue::Unit]),
-            FfiValue::Tuple(vec![FfiValue::Unit]),
-            FfiValue::Record(vec![(text("k"), FfiValue::Unit)]),
-            FfiValue::Code(FfiExpr::Unit),
-            FfiValue::TaggedUnion(1, Box::new(FfiValue::Unit)),
-        ];
-        assert_eq!(
-            hex(&values),
-            "\
-             010000000900000000000000000000000100000002000000000000000000e03f03000000\
-             010000000000000073040000000100000000000000010000000500000001000000000000\
-             000100000006000000010000000000000001000000000000006b01000000070000000100\
-             000008000000010000000000000001000000"
+        let abi = crate::plugin::loader::PLUGIN_ABI.to_str().unwrap();
+        let path = format!("{}/tests/plugin_abi/{abi}.json", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("MIMIUM_UPDATE_PLUGIN_ABI").is_some() {
+            std::fs::write(&path, &format).unwrap();
+        }
+        let frozen = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}. See the documentation of this test"))
+            .replace("\r\n", "\n");
+        assert!(
+            format == frozen,
+            "The serialized format differs from {path}, which can break existing plugins. \
+             See the documentation of this test. The format is now:\n{format}"
         );
     }
 }
