@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use mimium_lang::interner::ToSymbol;
-use mimium_lang::plugin::loader::PluginLoader;
+use mimium_lang::plugin::loader::{PluginLoader, skipped_by_default};
 
 /// Build a plugin as a shared library, and return its path without extension.
 ///
@@ -312,9 +312,9 @@ fn test_selected_directory_is_loaded_completely() {
     std::fs::copy(&fixture, file("mimium_a")).unwrap();
     std::fs::copy(&fixture, file("libmimium_a_b")).unwrap();
     std::fs::write(file("other"), "").unwrap();
-    std::fs::write(file("mimium_skipped"), "").unwrap();
-    let skip = ["mimium_skipped"];
-    assert_eq!(loader.load_all_from_dir(&dir, &skip).unwrap(), 2);
+    std::fs::write(file("mimium_guitools"), "").unwrap();
+    let skip = skipped_by_default(false);
+    assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 2);
     assert_eq!(loader.loaded_plugins().len(), 2);
 
     // A file that is not a library is not passed over.

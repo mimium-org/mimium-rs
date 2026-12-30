@@ -728,20 +728,14 @@ impl PluginLoader {
         Ok(())
     }
 
-    /// Load all plugins from a specific directory.
+    /// Load all plugins from a specific directory, except the libraries in `skip`.
+    ///
+    /// A plugin that cannot be loaded, or is loaded already, is passed over. See
+    /// [`skipped_by_default`] for `skip`.
     pub fn load_plugins_from_dir<P: AsRef<Path>>(
         &mut self,
         dir: P,
-    ) -> Result<usize, PluginLoaderError> {
-        self.load_plugins_from_dir_with_skip_substrings(dir, &[])
-    }
-
-    /// Load all plugins from a specific directory, skipping files whose names
-    /// contain any of the provided substrings.
-    pub fn load_plugins_from_dir_with_skip_substrings<P: AsRef<Path>>(
-        &mut self,
-        dir: P,
-        skip_substrings: &[&str],
+        skip: &[&str],
     ) -> Result<usize, PluginLoaderError> {
         let plugin_dir = dir.as_ref();
 
@@ -759,22 +753,8 @@ impl PluginLoader {
             let path = entry.path();
 
             if is_library_file(&path) && is_mimium_plugin(&path) {
-                // Skip guitools plugin - it should only be loaded as a SystemPlugin
-                // to ensure proper mainloop integration
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if file_name.contains("guitools") {
-                    crate::log::debug!(
-                        "Skipping guitools plugin (should be loaded as SystemPlugin only): {}",
-                        path.display()
-                    );
-                    continue;
-                }
-
-                if skip_substrings
-                    .iter()
-                    .any(|needle| file_name.contains(needle))
-                {
-                    crate::log::debug!("Skipping plugin by filter: {}", path.display());
+                if is_skipped(&path, skip) {
+                    crate::log::debug!("Skipping plugin by name: {}", path.display());
                     continue;
                 }
 
@@ -809,8 +789,7 @@ impl PluginLoader {
     ///
     /// Files are chosen by the same naming convention as in the plugin directories. But a
     /// missing directory and a plugin that cannot be loaded are errors here, and a plugin is
-    /// loaded even if another one has the same name. `skip` has library names without the
-    /// prefix `lib` and the extension.
+    /// loaded even if another one has the same name.
     pub fn load_all_from_dir<P: AsRef<Path>>(
         &mut self,
         dir: P,
@@ -825,8 +804,7 @@ impl PluginLoader {
             })
             .map_err(|e| PluginLoaderError::DirectoryReadFailed(dir.to_path_buf(), e))?;
         paths.retain(|path| {
-            is_library_file(path)
-                && plugin_file_name(path).is_some_and(|name| !skip.contains(&name))
+            is_library_file(path) && is_mimium_plugin(path) && !is_skipped(path, skip)
         });
         // The order in a directory differs between systems.
         paths.sort();
@@ -834,21 +812,10 @@ impl PluginLoader {
         Ok(paths.len())
     }
 
-    /// Load all plugins from the standard plugin directory.
-    pub fn load_builtin_plugins(&mut self) -> Result<(), PluginLoaderError> {
+    /// Load all plugins from the standard plugin directory, except the libraries in `skip`.
+    pub fn load_builtin_plugins(&mut self, skip: &[&str]) -> Result<(), PluginLoaderError> {
         let plugin_dir = get_plugin_directory()?;
-        self.load_plugins_from_dir(plugin_dir)?;
-        Ok(())
-    }
-
-    /// Load all plugins from the standard plugin directory, skipping files whose
-    /// names contain any of the provided substrings.
-    pub fn load_builtin_plugins_with_skip_substrings(
-        &mut self,
-        skip_substrings: &[&str],
-    ) -> Result<(), PluginLoaderError> {
-        let plugin_dir = get_plugin_directory()?;
-        self.load_plugins_from_dir_with_skip_substrings(plugin_dir, skip_substrings)?;
+        self.load_plugins_from_dir(plugin_dir, skip)?;
         Ok(())
     }
 
@@ -1156,6 +1123,25 @@ fn is_library_file(path: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn is_mimium_plugin(path: &Path) -> bool {
     plugin_file_name(path).is_some()
+}
+
+/// Plugins that are not loaded from any directory, because the host provides them as system
+/// plugins. The names are those of the libraries, without the prefix `lib` and the extension.
+///
+/// `guitools` needs the main loop of the host. `symphonia` is only a system plugin on the WASM
+/// backend.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn skipped_by_default(use_wasm_backend: bool) -> &'static [&'static str] {
+    if use_wasm_backend {
+        &["mimium_guitools", "mimium_symphonia"]
+    } else {
+        &["mimium_guitools"]
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_skipped(path: &Path, skip: &[&str]) -> bool {
+    plugin_file_name(path).is_some_and(|name| skip.contains(&name))
 }
 
 /// Name of a plugin library without the prefix `lib` and the extension, such as `mimium_midi`.

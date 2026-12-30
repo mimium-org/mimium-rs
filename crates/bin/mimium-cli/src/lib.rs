@@ -458,13 +458,8 @@ pub fn get_default_context(
     #[cfg(not(target_arch = "wasm32"))]
     {
         ctx.init_plugin_loader();
+        let skip = mimium_lang::plugin::loader::skipped_by_default(use_wasm_backend);
         if let Some(loader) = ctx.get_plugin_loader_mut() {
-            // mimium provides these itself, as system plugins.
-            let skip: &[&str] = if use_wasm_backend {
-                &["mimium_guitools", "mimium_symphonia"]
-            } else {
-                &["mimium_guitools"]
-            };
             plugin_dirs.iter().try_for_each(|dir| {
                 let count = loader
                     .load_all_from_dir(dir, skip)
@@ -486,40 +481,14 @@ pub fn get_default_context(
             && let Some(exe_dir) = exe_path.parent()
             && let Some(loader) = ctx.get_plugin_loader_mut()
         {
-            // Load all plugins except guitools when GUI is requested as SystemPlugin
-            // (guitools will be loaded as SystemPlugin to avoid duplicates)
-            loaded_count = if use_wasm_backend {
-                loader
-                    .load_plugins_from_dir_with_skip_substrings(exe_dir, &["symphonia"])
-                    .unwrap_or(0)
-            } else {
-                loader.load_plugins_from_dir(exe_dir).unwrap_or(0)
-            };
-
-            if loaded_count > 0 {
-                log::debug!("Loaded {loaded_count} plugin(s) from executable directory");
-
-                // When GUI is requested, unload guitools if it was loaded dynamically
-                // since we'll add it as a SystemPlugin instead
-                if with_gui {
-                    // Note: Currently we don't have unload functionality,
-                    // but the SystemPlugin version will take precedence
-                    log::debug!("GUI mode: guitools will be provided as SystemPlugin");
-                }
-            }
+            loaded_count = loader.load_plugins_from_dir(exe_dir, skip).unwrap_or(0);
+            log::debug!("Loaded {loaded_count} plugin(s) from executable directory");
         }
 
         // If no plugins loaded from exe directory, try standard plugin directory
         if loaded_count == 0
-            && let Err(e) = if let Some(loader) = ctx.get_plugin_loader_mut() {
-                if use_wasm_backend {
-                    loader.load_builtin_plugins_with_skip_substrings(&["symphonia"])
-                } else {
-                    loader.load_builtin_plugins()
-                }
-            } else {
-                Ok(())
-            }
+            && let Some(loader) = ctx.get_plugin_loader_mut()
+            && let Err(e) = loader.load_builtin_plugins(skip)
         {
             log::debug!("No builtin dynamic plugins found: {e:?}");
         }
