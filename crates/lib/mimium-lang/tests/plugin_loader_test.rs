@@ -76,8 +76,8 @@ fn fixture_path() -> PathBuf {
 /// A path for a directory of plugins that no other process uses, because the tests of the VM and
 /// the WASM backend run at the same time. Nothing exists at the path.
 fn unused_plugin_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{name}_{}", std::process::id()));
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -344,8 +344,11 @@ fn test_selected_directory_is_loaded_completely() {
     let types = loader.get_type_infos();
     let types = types.iter().map(|info| info.name.to_string()).collect();
     assert_eq!(sorted(types), functions);
-    let on_vm = loader.get_runtime_functions();
-    let on_vm = on_vm.iter().map(|f| f.get_name().to_string()).collect();
+    // The functions keep the libraries loaded, and Windows cannot delete loaded libraries.
+    let on_vm = {
+        let functions = loader.get_runtime_functions();
+        functions.iter().map(|f| f.get_name().to_string()).collect()
+    };
     assert_eq!(sorted(on_vm), functions);
 
     // Files with the names of loaded plugins are not loaded again, but count as available.
