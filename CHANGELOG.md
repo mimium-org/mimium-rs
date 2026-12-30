@@ -4,6 +4,7 @@
 
 ### Fixed bugs
 
+- The plugins in the release archives, and those installed by `scripts/install_local_artifacts.sh`, have the file names that `mimium-cli` looks for, such as `libmimium_midi.so`. Previously they were never loaded.
 - Default values of parameters can contain operators and qualified names, such as `fn f(x, min=-0.7)`, also in programs without macros. Such programs panicked the compiler, for example with only `use drive::clamp`.
 - Calls with an incomplete record, such as `f({a = 1.0, ..})`, now fill in the default values of the omitted parameters. The VM returned wrong values and WASM made an invalid module.
 - `f({..})` now also works for a function whose only parameter has a default value.
