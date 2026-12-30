@@ -111,6 +111,8 @@ The macro generates a companion wrapper method with the same name that has the l
 | Arguments | `f64`, `String` |
 | Return | `f64`, `(f64, f64)`, `(f64, f64, f64)`, ... , `()` |
 
+A tuple can also be declared as a record in the type of the function. Records are laid out in the alphabetical order of their field names, so the tuple has to be in that order.
+
 ### Step 3: Implement `SystemPlugin`
 
 ```rust
@@ -178,7 +180,9 @@ The WASM backend compiles mimium code to WebAssembly and executes it via Wasmtim
 
 ### Audio Handle and `wasm_audio_handle`
 
-For plugins that provide runtime functions used on the audio thread, add a `wasm_audio_handle` section to `mimium_export_plugin!`. This generates an `into_wasm_plugin_fn_map()` method on your audio handle type, which converts it into a `WasmPluginFnMap` — a `HashMap<String, Arc<dyn Fn(&[f64]) -> Option<f64>>>` that the WASM runtime registers as host imports.
+For plugins that provide runtime functions used on the audio thread, add a `wasm_audio_handle` section to `mimium_export_plugin!`. This generates an `into_wasm_plugin_fn_map()` method on your audio handle type, which converts it into a `WasmPluginFnMap` — a map from names to `Arc<dyn Fn(&[f64]) -> Option<f64>>` that the WASM runtime registers as host imports.
+
+Dynamically loaded plugins do not need this. The host calls their functions in `runtime_functions` directly on both backends, and locks the plugin during each call on the WASM backend.
 
 #### Pattern: Freeze + Audio Handle
 
@@ -350,6 +354,20 @@ For `type_infos` with stage 0, you can use either `ty_expr:` (inline type expres
 
 The WASM hooks mirror the native VM hooks but receive `&mut WasmEngine` instead of `&mut Machine`. Plugins can implement both sets of hooks to support both backends. If a plugin only needs to perform backend-agnostic work (e.g., connecting to MIDI devices), it can implement both `after_main` and `after_main_wasm` with the same logic, ignoring the engine parameter.
 
+### Dynamically Loaded Plugins
+
+The hooks of `SystemPlugin` are not called for dynamically loaded plugins. Instead, name a method in `mimium_export_plugin!`:
+
+```rust
+mimium_export_plugin! {
+    // ... (plugin_type, plugin_name, etc.)
+    after_main: connect,
+    // ...
+}
+```
+
+The method has the signature `fn(&mut self)`. It is called on both backends after `main` was executed and before audio starts, so it can use settings that the program made with runtime functions, such as the name of a MIDI port. See `mimium-midi` for an example.
+
 ---
 
 ## Dynamic Loading
@@ -364,6 +382,7 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 | `mimium_plugin_metadata` | Returns plugin name, version, and capability flags |
 | `mimium_plugin_create` | Constructs a plugin instance |
 | `mimium_plugin_destroy` | Drops and deallocates the plugin instance |
+| `mimium_plugin_after_main` | Called after `main` was executed (only if `after_main` is given) |
 | `mimium_plugin_free_buffer` | Releases a buffer returned by a macro function |
 | `mimium_plugin_get_function` | Dispatches a runtime function call by name |
 | `mimium_plugin_get_macro` | Dispatches a macro function call by name (serialized arguments and result) |
@@ -442,7 +461,7 @@ Example: `function!(vec![numeric!(), numeric!()], numeric!())` represents `(floa
 | Plugin | Key Features | Dynamic | WASM | Reference For |
 |--------|-------------|---------|------|---------------|
 | `mimium-scheduler` | Audio worker, WASM audio worker, lifecycle hooks | No | Yes | `SystemPlugin` with dual-backend audio workers |
-| `mimium-midi` | `#[mimium_plugin_fn]`, macros, `mimium_export_plugin!` | Yes | No | Dynamic loading, macro + runtime combination |
+| `mimium-midi` | `#[mimium_plugin_fn]`, macros, `after_main`, `mimium_export_plugin!` | Yes | Yes | Dynamic loading, macro + runtime combination |
 | `mimium-guitools` | Macros, `wasm_audio_handle`, GUI main loop | Yes | Yes | Full WASM integration, freeze pattern |
 | `mimium-symphonia` | UGen, sample playback | Yes | No | `UGenPlugin` pattern |
 

@@ -24,6 +24,9 @@
 //! - `mimium_plugin_free_buffer(ptr: *mut u8, len: usize)`
 //!   Releases a buffer that a macro function of the plugin returned.
 //!
+//! It can also export `mimium_plugin_after_main(instance: *mut PluginInstance)`, which
+//! is called after `main` was executed and before audio starts, on both backends.
+//!
 //! # Safety
 //!
 //! Loading plugins is inherently unsafe as it involves executing arbitrary code
@@ -160,6 +163,9 @@ type PluginCreateFn = unsafe extern "C" fn() -> *mut PluginInstance;
 /// Type of the `mimium_plugin_destroy` export.
 type PluginDestroyFn = unsafe extern "C" fn(instance: *mut PluginInstance);
 
+/// Type of the `mimium_plugin_after_main` export.
+type PluginAfterMainFn = unsafe extern "C" fn(instance: *mut PluginInstance);
+
 /// Type of the `mimium_plugin_get_function` export.
 ///
 /// Returns a function pointer for the named plugin function, or null if not found.
@@ -217,6 +223,8 @@ pub struct LoadedPlugin {
     destroy_fn: PluginDestroyFn,
     /// Releases buffers returned by macro functions.
     free_buffer_fn: PluginFreeBufferFn,
+    /// Hook called after `main` was executed (optional).
+    after_main_fn: Option<PluginAfterMainFn>,
     /// Function lookup function pointer (optional).
     get_function_fn: Option<PluginGetFunctionFn>,
     /// Macro function lookup function pointer (optional).
@@ -549,6 +557,14 @@ unsafe impl Send for DynPluginFunctionInfo {}
 #[cfg(not(target_arch = "wasm32"))]
 unsafe impl Sync for DynPluginFunctionInfo {}
 
+/// Pointer to a plugin instance that is shared between threads behind a lock.
+#[cfg(not(target_arch = "wasm32"))]
+struct InstancePtr(*mut PluginInstance);
+
+// SAFETY: Plugins have to support calls from different threads that do not overlap.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Send for InstancePtr {}
+
 // -------------------------------------------------------------------------
 // Plugin loader
 // -------------------------------------------------------------------------
@@ -612,6 +628,10 @@ impl PluginLoader {
                 .map_err(|_| PluginLoaderError::MissingSymbol("mimium_plugin_free_buffer"))?
         };
 
+        // Try to load the optional after_main symbol
+        let after_main_fn: Option<Symbol<PluginAfterMainFn>> =
+            unsafe { library.get(b"mimium_plugin_after_main\0").ok() };
+
         // Try to load the optional get_function symbol
         let get_function_fn: Option<Symbol<PluginGetFunctionFn>> =
             unsafe { library.get(b"mimium_plugin_get_function\0").ok() };
@@ -640,6 +660,7 @@ impl PluginLoader {
         // Copy the destroy function pointer before moving library
         let destroy_fn_ptr = *destroy_fn;
         let free_buffer_fn_ptr = *free_buffer_fn;
+        let after_main_fn_ptr = after_main_fn.as_ref().map(|f| **f);
         let get_function_fn_ptr = get_function_fn.as_ref().map(|f| **f);
         let get_macro_fn_ptr = get_macro_fn.as_ref().map(|f| **f);
         let get_type_infos_fn_ptr = get_type_infos_fn.as_ref().map(|f| **f);
@@ -651,6 +672,7 @@ impl PluginLoader {
             instance,
             destroy_fn: destroy_fn_ptr,
             free_buffer_fn: free_buffer_fn_ptr,
+            after_main_fn: after_main_fn_ptr,
             get_function_fn: get_function_fn_ptr,
             get_macro_fn: get_macro_fn_ptr,
             get_type_infos_fn: get_type_infos_fn_ptr,
@@ -858,51 +880,79 @@ impl PluginLoader {
     /// stage 1 (machine/runtime) and looking up the corresponding FFI
     /// function from `mimium_plugin_get_function`.
     pub fn get_runtime_functions(&self) -> Vec<Box<dyn crate::plugin::MachineFunction>> {
-        use crate::interner::ToSymbol;
+        self.runtime_functions()
+            .map(|(plugin, name, func)| {
+                crate::log::info!("Registered dynamic runtime function: {name}");
+                // SAFETY: The instance and the function belong to the same loaded plugin.
+                let wrapper = unsafe { DynPluginFunctionInfo::new(name, plugin.instance, func) };
+                Box::new(wrapper) as Box<dyn crate::plugin::MachineFunction>
+            })
+            .collect()
+    }
 
-        let mut result = Vec::new();
+    /// Get all runtime functions from loaded plugins as handlers for the WASM backend.
+    ///
+    /// The handlers must not be called after this loader is dropped.
+    pub fn get_wasm_plugin_fns(&self) -> crate::runtime::wasm::WasmPluginFnMap {
+        use std::sync::{Arc, Mutex};
 
-        for plugin in &self.plugins {
-            if !plugin.metadata.capabilities.has_runtime_functions {
-                continue;
-            }
+        // Handlers can be called at the same time by the audio thread and by the thread that
+        // prepares the next module for a hot swap, so each instance needs a lock.
+        let instances: Vec<_> = self
+            .plugins
+            .iter()
+            .map(|plugin| Arc::new(Mutex::new(InstancePtr(plugin.instance))))
+            .collect();
 
-            let get_function_fn = match plugin.get_function_fn {
-                Some(f) => f,
-                None => continue,
-            };
-
-            // Discover runtime functions from type info (stage 1)
-            let type_infos = match plugin.get_type_infos() {
-                Some(infos) => infos,
-                None => continue,
-            };
-
-            let runtime_infos: Vec<_> = type_infos
-                .into_iter()
-                .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(1)))
-                .collect();
-
-            for info in runtime_infos {
-                let name_str = info.name.as_str();
-                let name_cstr = match std::ffi::CString::new(name_str) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-
-                let func = unsafe { get_function_fn(name_cstr.as_ptr()) };
-                if let Some(func) = func {
-                    let wrapper = unsafe {
-                        DynPluginFunctionInfo::new(name_str.to_symbol(), plugin.instance, func)
-                    };
-
-                    crate::log::info!("Registered dynamic runtime function: {name_str}");
-                    result.push(Box::new(wrapper) as Box<dyn crate::plugin::MachineFunction>);
-                }
-            }
+        let mut fns = crate::runtime::wasm::WasmPluginFnMap::new();
+        for (plugin, name, func) in self.runtime_functions() {
+            let instance = self
+                .plugins
+                .iter()
+                .position(|p| std::ptr::eq(p, plugin))
+                .map(|i| instances[i].clone())
+                .expect("The function belongs to a loaded plugin");
+            fns.insert_handle_fn(
+                name.to_string(),
+                Arc::new(move |handle| {
+                    if let Ok(instance) = instance.lock() {
+                        // SAFETY: The lock gives exclusive access to the instance.
+                        unsafe { func(instance.0, handle) };
+                    }
+                }),
+            );
         }
+        fns
+    }
 
-        result
+    /// Call the hook after `main` of all plugins that have one.
+    pub fn run_after_main(&self) {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| plugin.after_main_fn.map(|hook| (plugin, hook)))
+            // SAFETY: The instance and the hook belong to the same loaded plugin.
+            .for_each(|(plugin, hook)| unsafe { hook(plugin.instance) });
+    }
+
+    /// Runtime functions of all plugins, discovered from their type information.
+    fn runtime_functions(
+        &self,
+    ) -> impl Iterator<Item = (&LoadedPlugin, crate::interner::Symbol, PluginFunctionFn)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.metadata.capabilities.has_runtime_functions)
+            .flat_map(|plugin| {
+                plugin
+                    .get_type_infos()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(1)))
+                    .filter_map(move |info| {
+                        plugin
+                            .get_function(info.name.as_str())
+                            .map(|func| (plugin, info.name, func))
+                    })
+            })
     }
 }
 

@@ -81,6 +81,8 @@ const MAX_SPECIALIZED_BUILTIN_ARITY: usize = 16;
 struct PluginFunctionIndices {
     /// Map: function name -> WASM import index
     functions: HashMap<Symbol, u32>,
+    /// Functions whose multi-word result is written to an address given as the last argument
+    dest_ptr_functions: HashSet<Symbol>,
 }
 
 /// Runtime primitive function indices for calling imports
@@ -268,6 +270,8 @@ pub struct WasmGenerator {
     export_section: ExportSection,
     /// Data section (static data and constants)
     data_section: DataSection,
+    /// Values of the string constants in `data_section`.
+    static_strings: HashMap<Symbol, i64>,
     /// Element section (function table for indirect calls)
     element_section: ElementSection,
     /// Global section (WASM global variables)
@@ -499,6 +503,7 @@ impl WasmGenerator {
             code_section: CodeSection::new(),
             export_section: ExportSection::new(),
             data_section: DataSection::new(),
+            static_strings: HashMap::new(),
             element_section: ElementSection::new(),
             global_section: GlobalSection::new(),
             mir,
@@ -840,8 +845,10 @@ impl WasmGenerator {
 
             let is_void = matches!(ret.to_type(), Type::Primitive(PType::Unit));
             let flat_ret_len = Self::flatten_type_to_valtypes(&ret.to_type()).len();
-            let uses_dest_ptr =
-                !is_void && flat_ret_len > 1 && Self::ext_function_uses_dest_ptr(name);
+            let uses_dest_ptr = !is_void && flat_ret_len > 1;
+            if uses_dest_ptr {
+                self.plugin_fns.dest_ptr_functions.insert(name);
+            }
 
             let return_types: Vec<ValType> = if uses_dest_ptr {
                 // Dest-pointer convention: the host writes the multi-word
@@ -906,6 +913,11 @@ impl WasmGenerator {
 
     /// Generate a WASM module from MIR
     pub fn generate(&mut self) -> Result<Vec<u8>, String> {
+        // Phase 0: Place temporary buffers and strings, whose addresses are fixed while
+        // function bodies are generated, after the state region.
+        self.mem_layout
+            .compute_function_state_offsets(&self.mir.functions);
+
         // Phase 1: Process MIR functions and generate WASM function declarations
         self.process_mir_functions()?;
 
@@ -926,10 +938,6 @@ impl WasmGenerator {
         self.export_functions()?;
 
         // Phase 3.5: Setup runtime globals
-        // Compute function state offsets for alloc_offset sizing; no longer used for GetState.
-        self.mem_layout
-            .compute_function_state_offsets(&self.mir.functions);
-
         // Global 0: Allocator pointer (mutable i32, starts at alloc_offset)
         self.global_section.global(
             wasm_encoder::GlobalType {
@@ -3005,7 +3013,11 @@ impl WasmGenerator {
 
                 if word_size == 1 {
                     // Single-word state: store value directly.
-                    let memarg = MemArg { offset: 0, align: 3, memory_index: 0 };
+                    let memarg = MemArg {
+                        offset: 0,
+                        align: 3,
+                        memory_index: 0,
+                    };
                     func.instruction(&W::GlobalGet(self.state_base_ptr_global));
                     func.instruction(&W::GlobalGet(self.state_pos_global));
                     func.instruction(&W::I32Add);
@@ -3023,9 +3035,17 @@ impl WasmGenerator {
                         func.instruction(&W::I32Add); // state_dst as i32
                         self.emit_value_load(value, func); // src_ptr (i64)
                         func.instruction(&W::I32WrapI64); // src_ptr as i32
-                        let src_memarg = MemArg { offset: (i * 8) as u64, align: 3, memory_index: 0 };
+                        let src_memarg = MemArg {
+                            offset: (i * 8) as u64,
+                            align: 3,
+                            memory_index: 0,
+                        };
                         func.instruction(&W::I64Load(src_memarg)); // load word i from src
-                        let dst_memarg = MemArg { offset: (i * 8) as u64, align: 3, memory_index: 0 };
+                        let dst_memarg = MemArg {
+                            offset: (i * 8) as u64,
+                            align: 3,
+                            memory_index: 0,
+                        };
                         func.instruction(&W::I64Store(dst_memarg)); // store to state+i*8
                     }
                 }
@@ -3372,47 +3392,8 @@ impl WasmGenerator {
 
             // Function calls
             I::Call(fn_ptr, args, ret_ty) => {
-                // Check if this is an ext function with multi-word return type
-                // (e.g. split_head/split_tail returning a tuple).
-                // Such functions use a dest-pointer calling convention:
-                // the codegen allocates temp space, passes it as an extra arg,
-                // and the host writes the result there.
                 if let mir::Value::ExtFunction(name, _fn_ty) = fn_ptr.as_ref() {
-                    let ret_words = ret_ty.word_size() as u32;
-                    let use_dest_ptr = ret_words > 1 && Self::ext_function_uses_dest_ptr(*name);
-                    if use_dest_ptr {
-                        // Multi-word return: dest-pointer convention
-                        let temp_addr = self.mem_layout.alloc_offset;
-                        self.mem_layout.alloc_offset += ret_words * 8;
-
-                        if let Some(import_idx) = self.resolve_ext_function(name) {
-                            // Load normal args with tuple flattening so that
-                            // aggregate values are expanded to match the
-                            // flattened import signature.
-                            self.emit_call_args_flattened_for_ext(name, args, func);
-                            // Push dest pointer as extra argument
-                            func.instruction(&W::I32Const(temp_addr as i32));
-                            func.instruction(&W::Call(import_idx));
-                        } else {
-                            return Err(format!(
-                                "Unknown external function in Call (multi-word return): {}",
-                                name.as_str()
-                            ));
-                        }
-                        // Push temp address as I64 — this is the tuple pointer result
-                        func.instruction(&W::I64Const(temp_addr as i64));
-                    } else {
-                        // Single-word return ExtFunction: standard call
-                        if let Some(import_idx) = self.resolve_ext_function(name) {
-                            self.emit_call_args_flattened_for_ext(name, args, func);
-                            func.instruction(&W::Call(import_idx));
-                        } else {
-                            return Err(format!(
-                                "Unknown external function in Call: {}",
-                                name.as_str()
-                            ));
-                        }
-                    }
+                    self.emit_ext_call(name, args, ret_ty, func)?;
                 } else {
                     // Non-ext function call: load args and call by index.
                     // Direct calls share the caller's state storage, navigated
@@ -3507,19 +3488,7 @@ impl WasmGenerator {
                 // Check if this is an external function call or a closure call
                 match closure_ptr.as_ref() {
                     mir::Value::ExtFunction(name, _fn_ty) => {
-                        // External function call - map to runtime imports.
-                        // Use flattened argument loading so that tuple args are
-                        // expanded into individual WASM values matching the
-                        // import signature produced by setup_plugin_imports.
-                        if let Some(import_idx) = self.resolve_ext_function(name) {
-                            self.emit_call_args_flattened_for_ext(name, args, func);
-                            func.instruction(&W::Call(import_idx));
-                        } else {
-                            return Err(format!(
-                                "Unknown external function in CallIndirect: {}",
-                                name.as_str()
-                            ));
-                        }
+                        self.emit_ext_call(name, args, ret_ty, func)?;
                     }
                     _ => {
                         let return_types: Vec<ValType> = {
@@ -3638,10 +3607,8 @@ impl WasmGenerator {
             }
 
             // String constants
-            I::String(_sym) => {
-                // String constant - return pointer to string in data section as i64
-                // TODO: Allocate strings in data section and return address
-                func.instruction(&W::I64Const(0)); // placeholder pointer
+            I::String(sym) => {
+                func.instruction(&W::I64Const(self.static_string(*sym)));
             }
 
             // Global variable access
@@ -3894,15 +3861,7 @@ impl WasmGenerator {
             I::CallCls(fn_ptr, args, ret_ty) => {
                 match fn_ptr.as_ref() {
                     mir::Value::ExtFunction(name, _fn_ty) => {
-                        self.emit_call_args_flattened_for_ext(name, args, func);
-                        if let Some(import_idx) = self.resolve_ext_function(name) {
-                            func.instruction(&W::Call(import_idx));
-                        } else {
-                            return Err(format!(
-                                "Unknown external function in CallCls: {}",
-                                name.as_str()
-                            ));
-                        }
+                        self.emit_ext_call(name, args, ret_ty, func)?;
                     }
                     _ => {
                         let return_types: Vec<ValType> = {
@@ -4423,6 +4382,37 @@ impl WasmGenerator {
     }
 
     /// Emit call arguments for external functions with per-function ABI overrides.
+    fn emit_ext_call(
+        &mut self,
+        name: &Symbol,
+        args: &[(VPtr, TypeNodeId)],
+        ret_ty: &TypeNodeId,
+        func: &mut Function,
+    ) -> Result<(), String> {
+        use wasm_encoder::Instruction as W;
+
+        let import_idx = self
+            .resolve_ext_function(name)
+            .ok_or_else(|| format!("Unknown external function: {}", name.as_str()))?;
+        self.emit_call_args_flattened_for_ext(name, args, func);
+
+        // The host writes a multi-word result to a buffer, whose address is an extra
+        // argument. The value of the call is the address.
+        let ret_words = ret_ty.word_size() as u32;
+        let uses_dest_ptr = self.plugin_fns.dest_ptr_functions.contains(name)
+            || (ret_words > 1 && Self::ext_function_uses_dest_ptr(*name));
+        if uses_dest_ptr {
+            let temp_addr = self.mem_layout.alloc_offset;
+            self.mem_layout.alloc_offset += ret_words * 8;
+            func.instruction(&W::I32Const(temp_addr as i32));
+            func.instruction(&W::Call(import_idx));
+            func.instruction(&W::I64Const(temp_addr as i64));
+        } else {
+            func.instruction(&W::Call(import_idx));
+        }
+        Ok(())
+    }
+
     fn emit_call_args_flattened_for_ext(
         &mut self,
         ext_name: &Symbol,
@@ -4725,6 +4715,28 @@ impl WasmGenerator {
 
         name_section.functions(&function_names);
         name_section
+    }
+
+    /// Place a string constant in the data section, and return its value.
+    ///
+    /// The value has the address in the lower 32 bits and the length in bytes in the
+    /// upper 32 bits. `crate::runtime::wasm` decodes it for plugin functions.
+    fn static_string(&mut self, text: Symbol) -> i64 {
+        if let Some(value) = self.static_strings.get(&text) {
+            return *value;
+        }
+        let bytes = text.as_str().as_bytes();
+        let address = self.mem_layout.alloc_offset;
+        let len = bytes.len() as u32;
+        self.data_section.active(
+            0,
+            &wasm_encoder::ConstExpr::i32_const(address as i32),
+            bytes.iter().copied(),
+        );
+        self.mem_layout.alloc_offset += len.next_multiple_of(8);
+        let value = ((len as i64) << 32) | address as i64;
+        self.static_strings.insert(text, value);
+        value
     }
 
     /// Compute the minimum initial number of linear-memory pages needed.
@@ -5545,5 +5557,27 @@ fn dsp(){
             )),
         );
         assert_eq!(value, 11.0);
+    }
+
+    /// The state of `dsp` must not overlap with the buffers of tuples returned by functions.
+    #[test]
+    fn large_state_does_not_overlap_with_temporary_buffers() {
+        // `f7` has 128 counters.
+        let doubled: String = (1..=7)
+            .map(|i| format!("fn f{i}(x){{ f{0}(x) + f{0}(x) }}\n", i - 1))
+            .collect();
+        let src = format!(
+            r#"
+fn count(x){{ self + x }}
+fn pair(x){{ (x, x + 1.0) }}
+fn f0(x){{
+    let (a, b) = pair(count(x))
+    a + b
+}}
+{doubled}
+fn dsp(){{ f7(1.0) }}
+"#
+        );
+        assert_eq!(run_wasm_dsp_f64(&src, None), 128.0 * 3.0);
     }
 }

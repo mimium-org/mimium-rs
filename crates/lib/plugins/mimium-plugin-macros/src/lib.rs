@@ -511,6 +511,7 @@ fn is_value_type(ty: &Type) -> bool {
 /// - `mimium_plugin_abi()` — identifier of the plugin ABI
 /// - `mimium_plugin_free_buffer()` — release of buffers returned by macros
 /// - `mimium_plugin_destroy()` — destructor
+/// - `mimium_plugin_after_main()` — hook called after `main`, if `after_main` is given
 /// - `mimium_plugin_get_function()` — runtime function dispatcher
 /// - `mimium_plugin_get_macro()` — macro function dispatcher
 /// - `mimium_plugin_get_type_infos()` — type info export
@@ -527,6 +528,9 @@ fn is_value_type(ty: &Type) -> bool {
 ///     // Optional: set to "try_new" for fallible constructors.
 ///     // Default is "default".
 ///     // constructor: "default",
+///     // Optional: method `fn(&mut self)` called after `main` was executed and before
+///     // audio starts, for example to connect to a device.
+///     // after_main: connect,
 ///     capabilities: {
 ///         has_audio_worker: false,
 ///         has_macros: true,
@@ -568,6 +572,7 @@ struct PluginExportInput {
     plugin_name: syn::LitStr,
     plugin_author: syn::LitStr,
     constructor: ConstructorKind,
+    after_main: Option<Ident>,
     capabilities: Capabilities,
     runtime_functions: Vec<FunctionMapping>,
     macro_functions: Vec<FunctionMapping>,
@@ -638,6 +643,7 @@ impl syn::parse::Parse for PluginExportInput {
         let mut plugin_name: Option<syn::LitStr> = None;
         let mut plugin_author: Option<syn::LitStr> = None;
         let mut constructor = ConstructorKind::Default;
+        let mut after_main: Option<Ident> = None;
         let mut capabilities: Option<Capabilities> = None;
         let mut runtime_functions = Vec::new();
         let mut macro_functions = Vec::new();
@@ -670,6 +676,9 @@ impl syn::parse::Parse for PluginExportInput {
                             ));
                         }
                     };
+                }
+                "after_main" => {
+                    after_main = Some(input.parse()?);
                 }
                 "capabilities" => {
                     let content;
@@ -714,6 +723,7 @@ impl syn::parse::Parse for PluginExportInput {
                 Error::new(proc_macro2::Span::call_site(), "missing plugin_author")
             })?,
             constructor,
+            after_main,
             capabilities: capabilities.ok_or_else(|| {
                 Error::new(proc_macro2::Span::call_site(), "missing capabilities")
             })?,
@@ -1028,6 +1038,18 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
         }
     });
 
+    let after_main_export = input.after_main.as_ref().map(|method| {
+        quote! {
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn mimium_plugin_after_main(instance: *mut PluginInstance) {
+                if !instance.is_null() {
+                    let plugin = unsafe { &mut *(instance as *mut #plugin_ty) };
+                    plugin.#method();
+                }
+            }
+        }
+    });
+
     // Build the full plugin name string with null terminator
     let plugin_name_with_nul = format!("{}\0", plugin_name_lit.value());
     let plugin_author_with_nul = format!("{}\0", plugin_author_lit.value());
@@ -1096,6 +1118,8 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                     }
                 }
             }
+
+            #after_main_export
 
             // -- Runtime function FFI wrappers
             #(#ffi_runtime_wrappers)*

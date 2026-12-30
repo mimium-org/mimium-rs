@@ -31,11 +31,11 @@ struct NoteCallBacks(pub [Vec<NoteCallBack>; 16]);
 
 impl NoteCallBacks {
     pub fn invoke_note_callback(&self, chan: u8, note: u8, vel: u8) {
-        if chan < 15 {
-            self.0[chan as usize]
-                .iter()
-                .for_each(|cb| cb(note as f64, vel as f64));
-        };
+        self.0
+            .get(chan as usize)
+            .into_iter()
+            .flatten()
+            .for_each(|cb| cb(note as f64, vel as f64));
     }
 }
 
@@ -76,7 +76,7 @@ impl MidiPlugin {
     }
     fn add_note_callback(&mut self, chan: u8, cb: NoteCallBack) {
         match self.note_callbacks.as_mut() {
-            Some(v) if chan < 15 => {
+            Some(v) if chan < 16 => {
                 v.0[chan as usize].push(cb);
             }
             _ => {}
@@ -169,26 +169,15 @@ impl MidiPlugin {
             }
         }
     }
-}
 
-impl Drop for MidiPlugin {
-    fn drop(&mut self) {
-        if let Some(c) = self.connection.take() {
-            c.close();
-        }
-    }
-}
-
-impl SystemPlugin for MidiPlugin {
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn after_main(&mut self, _machine: &mut vm::Machine) -> vm::ReturnCode {
+    /// Connect to the MIDI device chosen by `set_midi_port`, or to the first one.
+    fn connect(&mut self) {
         if self.connection.is_some() {
-            return 0;
+            return;
         }
-        let input = self.input.as_ref().unwrap();
+        let Some(input) = self.input.as_ref() else {
+            return;
+        };
         let ports = input.ports();
 
         let port_opt = match (&self.port_name, ports.is_empty()) {
@@ -238,6 +227,33 @@ impl SystemPlugin for MidiPlugin {
         } else {
             log::warn!("No MIDI devices found.")
         }
+    }
+}
+
+impl Drop for MidiPlugin {
+    fn drop(&mut self) {
+        if let Some(c) = self.connection.take() {
+            c.close();
+        }
+    }
+}
+
+impl SystemPlugin for MidiPlugin {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn after_main(&mut self, _machine: &mut vm::Machine) -> vm::ReturnCode {
+        self.connect();
+        0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn after_main_wasm(
+        &mut self,
+        _engine: &mut mimium_lang::runtime::wasm::engine::WasmEngine,
+    ) -> vm::ReturnCode {
+        self.connect();
         0
     }
 
@@ -310,6 +326,7 @@ mimium_export_plugin! {
     plugin_name: "mimium-midi",
     plugin_author: "mimium-org",
     constructor: "try_new",
+    after_main: connect,
     capabilities: {
         has_audio_worker: false,
         has_macros: true,
@@ -337,4 +354,44 @@ mimium_export_plugin! {
             stage: 1
         },
     ],
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use midir::{MidiOutput, os::unix::VirtualOutput};
+    use std::time::Duration;
+
+    /// Sends a note to the plugin through a virtual MIDI port.
+    #[test]
+    #[ignore = "needs a MIDI system, which containers and CI do not have"]
+    fn receives_notes_after_connecting() {
+        const PORT: &str = "mimium midi test";
+
+        let mut output = MidiOutput::new(PORT)
+            .expect("no MIDI system")
+            .create_virtual(PORT)
+            .expect("failed to create a virtual port");
+
+        let mut plugin = MidiPlugin::try_new().expect("no MIDI system");
+        // The name of the port has prefixes and suffixes on some systems.
+        let input = plugin.input.as_ref().unwrap();
+        plugin.port_name = input
+            .ports()
+            .iter()
+            .filter_map(|port| input.port_name(port).ok())
+            .find(|name| name.contains(PORT));
+        assert!(plugin.port_name.is_some(), "virtual port not found");
+
+        let args = [0.0, 69.0, 0.0].map(|n| (Value::Number(n), numeric!()));
+        plugin.midi_note_mono_macro(&args);
+        plugin.connect();
+
+        output.send(&[0x90, 60, 100]).expect("failed to send");
+        let received = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            plugin.__get_midi_note_impl(0.0) == (60.0, 100.0)
+        });
+        assert!(received, "the note did not arrive");
+    }
 }
