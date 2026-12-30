@@ -73,6 +73,15 @@ fn fixture_path() -> PathBuf {
     PATH.clone()
 }
 
+/// A path for a directory of plugins that no other process uses, because the tests of the VM and
+/// the WASM backend run at the same time. Nothing exists at the path.
+fn unused_plugin_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn context_with_fixture() -> mimium_lang::ExecContext {
     let mut ctx = mimium_lang::ExecContext::new(std::iter::empty(), None, Default::default());
     ctx.load_dynamic_plugin(fixture_path())
@@ -300,8 +309,7 @@ fn test_call_plugin_macro() {
 
 #[test]
 fn test_selected_directory_is_loaded_completely() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("selected_plugins");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unused_plugin_dir("selected_plugins");
     let mut loader = PluginLoader::new();
     assert!(loader.load_all_from_dir(&dir, &[]).is_err());
 
@@ -344,6 +352,9 @@ fn test_selected_directory_is_loaded_completely() {
     assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 0);
     assert_eq!(loader.load_plugins_from_dir(&dir, skip).unwrap(), 2);
     assert_eq!(loader.loaded_plugins().len(), 2);
+
+    drop(loader);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A missing device must not stop programs that do not need it.
@@ -351,14 +362,14 @@ fn test_selected_directory_is_loaded_completely() {
 fn test_plugin_that_cannot_be_initialized_is_left_out() {
     // The variable must not affect the other tests, so this test runs itself in a new process.
     const FAILS: &str = "MIMIUM_FIXTURE_FAILS";
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("failing_plugins");
-    if std::env::var_os(FAILS).is_some() {
+    const DIR: &str = "MIMIUM_TEST_FAILING_PLUGIN_DIR";
+    if let Some(dir) = std::env::var_os(DIR) {
         let mut loader = PluginLoader::new();
         assert_eq!(loader.load_all_from_dir(&dir, &[]).unwrap(), 0);
         assert!(loader.get_type_infos().is_empty());
         return;
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unused_plugin_dir("failing_plugins");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(
         fixture_path().with_extension(DLL_EXTENSION),
@@ -372,8 +383,10 @@ fn test_plugin_that_cannot_be_initialized_is_left_out() {
             "test_plugin_that_cannot_be_initialized_is_left_out",
         ])
         .env(FAILS, "1")
+        .env(DIR, &dir)
         .output()
         .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
