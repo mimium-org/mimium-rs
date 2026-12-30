@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-audiodriver"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "cpal",
  "mimium-lang",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-bintools"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "mimium-cli",
  "mimium-fmt",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-cli"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-diff-visualizer"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "mimium-lang",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-fmt"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "clap",
  "mimium-lang",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-guitools"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "atomic_float",
  "eframe",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-lang"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "ariadne",
  "bincode",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-language-server"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "chumsky",
  "dashmap 6.1.0",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-midi"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "atomic_float",
  "midir",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-plugin-fixture"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "mimium-lang",
  "mimium-plugin-macros",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-plugin-macros"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "mimium-lang",
  "proc-macro2",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-scheduler"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "log",
  "mimium-lang",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-symphonia"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "mimium-audiodriver",
  "mimium-lang",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-test"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "include_dir",
  "mimium-audiodriver",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "mimium-web"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "console_error_panic_hook",
  "itertools 0.13.0",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "state-tree"
-version = "4.1.5"
+version = "4.2.0"
 dependencies = [
  "itertools 0.13.0",
  "log",
