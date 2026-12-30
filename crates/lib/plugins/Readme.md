@@ -418,7 +418,7 @@ Shared library files must follow the naming convention:
 - Linux: `libmimium_<name>.so`
 - Windows: `mimium_<name>.dll`
 
-`mimium-cli --plugin-dir <DIR>` loads all plugins in another directory as well, before those above. The same naming convention applies. The option can be given several times. These plugins take precedence over plugins with the same name in the directories above. It is an error if the directory does not exist, or if one of its plugins cannot be loaded.
+`mimium-cli --plugin-dir <DIR>` loads all plugins in another directory as well, before those above. The same naming convention applies. The option can be given several times. If several plugins have the same file name or define the same function, the one that is loaded first is used, so these plugins take precedence over those in the directories above. Plugins that mimium provides itself are left out with a warning: `guitools`, and `symphonia` on the WASM backend. It is an error if the directory does not exist, or if one of its plugins cannot be loaded.
 
 ---
 

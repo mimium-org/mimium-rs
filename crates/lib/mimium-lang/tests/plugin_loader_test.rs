@@ -317,6 +317,31 @@ fn test_selected_directory_is_loaded_completely() {
     assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 2);
     assert_eq!(loader.loaded_plugins().len(), 2);
 
-    // A file that is not a library is not passed over.
-    assert!(PluginLoader::new().load_all_from_dir(&dir, &[]).is_err());
+    // A file that is not a library is not passed over, and the error names it.
+    let error = PluginLoader::new()
+        .load_all_from_dir(&dir, &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("mimium_guitools"), "{error}");
+
+    // Both plugins define the same functions, and only those of the first one are used.
+    let functions = [
+        "fixture_had_label_after_main",
+        "fixture_set_label",
+        "fixture_sum_and_difference",
+    ];
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let types = loader.get_type_infos();
+    let types = types.iter().map(|info| info.name.to_string()).collect();
+    assert_eq!(sorted(types), functions);
+    let on_vm = loader.get_runtime_functions();
+    let on_vm = on_vm.iter().map(|f| f.get_name().to_string()).collect();
+    assert_eq!(sorted(on_vm), functions);
+
+    // Files with the names of loaded plugins are not loaded again, but count as available.
+    assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 0);
+    assert_eq!(loader.load_plugins_from_dir(&dir, skip).unwrap(), 2);
+    assert_eq!(loader.loaded_plugins().len(), 2);
 }

@@ -2,7 +2,9 @@ mod async_compiler;
 mod logger;
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, mpsc},
@@ -468,7 +470,7 @@ pub fn get_default_context(
                         span: Location::default(),
                     })?;
                 if count == 0 {
-                    log::warn!("No plugins found in {}", dir.display());
+                    log::warn!("No plugins to load in {}", dir.display());
                 }
                 Ok(())
             })?;
@@ -511,6 +513,18 @@ pub fn get_default_context(
     Ok(ctx)
 }
 
+/// Arguments for `mimium-cli` to compile a file like this process does.
+#[cfg(not(target_arch = "wasm32"))]
+fn wasm_compile_args(file: &Path, plugin_dirs: &[PathBuf]) -> Vec<OsString> {
+    let plugin_args = plugin_dirs
+        .iter()
+        .flat_map(|dir| [OsString::from("--plugin-dir"), dir.into()]);
+    [file.into(), "--backend=wasm".into(), "--emit-wasm".into()]
+        .into_iter()
+        .chain(plugin_args)
+        .collect()
+}
+
 struct FileRunner {
     pub tx_compiler: mpsc::Sender<CompileRequest>,
     pub rx_compiler: mpsc::Receiver<Result<Response, Errors>>,
@@ -518,6 +532,8 @@ struct FileRunner {
     pub fullpath: PathBuf,
     /// When true, recompilation targets the WASM backend instead of the native VM.
     pub use_wasm: bool,
+    /// Plugin directories given by the user, which a compiler in another process needs as well.
+    plugin_dirs: Vec<PathBuf>,
     /// Last successfully prepared WASM program metadata.
     ///
     /// This is used on the non-RT thread to build deterministic
@@ -587,6 +603,7 @@ impl FileRunner {
         path: PathBuf,
         prog_tx: Option<mpsc::Sender<ProgramPayload>>,
         use_wasm: bool,
+        plugin_dirs: Vec<PathBuf>,
         #[cfg(not(target_arch = "wasm32"))] old_program: Option<OldWasmProgram>,
         #[cfg(not(target_arch = "wasm32"))] retired_engine_receiver: Option<
             mpsc::Receiver<mimium_lang::runtime::wasm::engine::WasmEngine>,
@@ -599,6 +616,7 @@ impl FileRunner {
             tx_prog: prog_tx,
             fullpath: path,
             use_wasm,
+            plugin_dirs,
             #[cfg(not(target_arch = "wasm32"))]
             old_program: Mutex::new(old_program),
             #[cfg(not(target_arch = "wasm32"))]
@@ -616,9 +634,7 @@ impl FileRunner {
     fn try_compile_wasm_in_subprocess(&self) -> Result<Vec<u8>, String> {
         let exe = env::current_exe().map_err(|e| format!("failed to resolve current exe: {e}"))?;
         let output = Command::new(exe)
-            .arg(self.fullpath.as_os_str())
-            .arg("--backend=wasm")
-            .arg("--emit-wasm")
+            .args(wasm_compile_args(&self.fullpath, &self.plugin_dirs))
             .output()
             .map_err(|e| format!("failed to spawn compiler subprocess: {e}"))?;
 
@@ -1134,6 +1150,7 @@ pub fn run_file(
                 fullpath.to_path_buf(),
                 driver.get_program_channel(),
                 true,
+                options.plugin_dirs,
                 Some(OldWasmProgram {
                     dsp_state_skeleton: dsp_skeleton,
                     ext_fns,
@@ -1238,6 +1255,7 @@ pub fn run_file(
                 fullpath.to_path_buf(),
                 driver.get_program_channel(),
                 true,
+                options.plugin_dirs,
                 Some(OldWasmProgram {
                     dsp_state_skeleton: dsp_skeleton,
                     ext_fns,
@@ -1288,6 +1306,7 @@ pub fn run_file(
                 fullpath.to_path_buf(),
                 driver.get_program_channel(),
                 false,
+                options.plugin_dirs,
                 None,
                 None,
             );
@@ -1397,5 +1416,20 @@ fn dsp(){
             message.contains("Failed to load the plugins in no/a"),
             "{message}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recompilation_uses_the_same_plugin_directories() {
+        let dirs = [PathBuf::from("a"), PathBuf::from("b c")];
+        let args = super::wasm_compile_args(&PathBuf::from("x.mmm"), &dirs);
+        let args = Args::parse_from(
+            [std::ffi::OsString::from("mimium-cli")]
+                .into_iter()
+                .chain(args),
+        );
+        assert_eq!(args.plugin_dirs, dirs);
+        assert_eq!(args.file.as_deref(), Some("x.mmm"));
+        assert!(args.mode.emit_wasm);
     }
 }
