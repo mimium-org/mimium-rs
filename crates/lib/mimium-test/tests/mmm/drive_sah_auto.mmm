@@ -1,0 +1,11 @@
+// @test {"times":6,"stereo":false,"expected":[0.0, 0.0, 0.0, 4.0, 4.0, 4.0],"web":true,"plugins":true}
+
+// `sah_auto` calls `phasor` with an incomplete record.
+use drive::sah_auto
+
+fn counter(){
+    self + 1
+}
+fn dsp(){
+    sah_auto(counter(), samplerate/4)
+}

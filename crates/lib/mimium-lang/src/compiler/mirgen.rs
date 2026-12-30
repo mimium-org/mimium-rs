@@ -961,6 +961,59 @@ impl Context {
             self.push_inst(Instruction::Call(fid, vec![], default_arg_data.ty))
         })
     }
+    /// Function called by `f_val` if `args` leaves out all of its parameters and it can
+    /// fill them by itself: every parameter has a default value.
+    fn all_defaults_callee(&self, f_val: &VPtr, args: &[ExprNodeId]) -> Option<FunctionId> {
+        if !Expr::is_all_defaults_args(args) {
+            return None;
+        }
+        let fid = match f_val.as_ref() {
+            Value::Function(fid) => *fid,
+            Value::Global(inner) => match inner.as_ref() {
+                Value::Function(fid) => *fid,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let params = &self.program.functions.get(fid)?.args;
+        let defaults = self.default_args_map.get(&FunctionId(fid as u64))?;
+        let has_default = |name: Symbol| defaults.iter().any(|default| default.name == name);
+        (!params.is_empty() && params.iter().all(|param| has_default(param.0)))
+            .then_some(FunctionId(fid as u64))
+    }
+
+    /// Evaluate the default values of all parameters of the function `fid`.
+    fn eval_all_default_args(
+        &mut self,
+        fid: FunctionId,
+        call_arg_ty: TypeNodeId,
+    ) -> Vec<(VPtr, TypeNodeId)> {
+        let param_names = self.program.functions[fid.0 as usize]
+            .args
+            .iter()
+            .map(|param| param.0)
+            .collect::<Vec<_>>();
+        let is_sole_param = param_names.len() == 1;
+        let fields = match call_arg_ty.to_type() {
+            Type::Record(fields) => fields,
+            _ => vec![],
+        };
+        param_names
+            .into_iter()
+            .map(|name| {
+                let field_ty = fields.iter().find(|field| field.key == name);
+                let ty = match field_ty {
+                    Some(field) if !is_sole_param => field.ty,
+                    _ => call_arg_ty,
+                };
+                let value = self
+                    .get_default_arg_call(name, fid)
+                    .expect("all_defaults_callee guarantees that the default value exists");
+                (value, ty)
+            })
+            .collect()
+    }
+
     fn lookup(&self, key: &Symbol) -> LookupRes<VPtr> {
         match self.valenv.lookup_cls(key) {
             LookupRes::Local(v) => LookupRes::Local(v.clone()),
@@ -2432,8 +2485,13 @@ impl Context {
                 // Returns (f_to_call, monomorphized_ret_ty, concrete_arg_ty).
                 // The concrete arg type is needed so the caller uses the correct
                 // word-size when laying out arguments on the stack.
+                let is_all_defaults_call = self.all_defaults_callee(&f_val, args).is_some();
                 let (f_to_call, monomorphized_rt, monomorphized_at) = if needs_monomorphization {
-                    let concrete_arg_ty = self.infer_concrete_call_arg_type(at, args);
+                    let concrete_arg_ty = if is_all_defaults_call {
+                        InferContext::substitute_type(at)
+                    } else {
+                        self.infer_concrete_call_arg_type(at, args)
+                    };
                     let concrete_ret_ty = ty;
 
                     // If the inferred types are still generic (we are inside a
@@ -2556,6 +2614,22 @@ impl Context {
                     {
                         monomorphized_rt = *ret_ty;
                     }
+                }
+
+                if let Some(fid) = self.all_defaults_callee(&f_to_call, args) {
+                    let raw_args = self.eval_all_default_args(fid, call_arg_ty);
+                    let coerced_args = if raw_args.len() == 1 {
+                        raw_args.clone()
+                    } else {
+                        self.coerce_args_for_call(raw_args.clone(), call_arg_ty)
+                    };
+                    let (res, state) = self.emit_call_to_value(
+                        &f_to_call,
+                        &raw_args,
+                        &coerced_args,
+                        monomorphized_rt,
+                    );
+                    return (res, monomorphized_rt, [app_state, state].concat());
                 }
 
                 // Handle parameter packing/unpacking if needed

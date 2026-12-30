@@ -1,0 +1,22 @@
+[package]
+name = "mimium-plugin-fixture"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "Dynamic plugin for the tests of the plugin loader."
+publish = false
+
+[lib]
+# The name does not start with "mimium_", so that mimium-cli does not load the library
+# from the build directory.
+name = "plugin_fixture"
+crate-type = ["cdylib"]
+
+[features]
+default = ["dynamic-plugin-abi"]
+dynamic-plugin-abi = []
+
+[dependencies]
+mimium-lang = { workspace = true }
+mimium-plugin-macros = { workspace = true }

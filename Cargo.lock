@@ -566,31 +566,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "colog"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c426b7af8d5e0ad79de6713996632ce31f0d68ba84068fb0d654b396e519df0"
-dependencies = [
- "colored",
- "env_logger",
- "log",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
-
-[[package]]
-name = "colored"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
-dependencies = [
- "lazy_static",
- "windows-sys 0.59.0",
-]
 
 [[package]]
 name = "combine"
@@ -2296,7 +2275,7 @@ name = "mimium-cli"
 version = "4.1.5"
 dependencies = [
  "clap",
- "colog",
+ "env_logger",
  "mimium-audiodriver",
  "mimium-guitools",
  "mimium-lang",
@@ -2332,7 +2311,6 @@ name = "mimium-guitools"
 version = "4.1.5"
 dependencies = [
  "atomic_float",
- "bincode",
  "eframe",
  "egui",
  "egui_plot",
@@ -2349,7 +2327,6 @@ dependencies = [
  "ariadne",
  "bincode",
  "chumsky",
- "colog",
  "half",
  "homedir",
  "intx",
@@ -2358,6 +2335,7 @@ dependencies = [
  "log",
  "mimalloc",
  "serde",
+ "serde_json",
  "slotmap",
  "state-tree",
  "string-interner",
@@ -2397,12 +2375,19 @@ name = "mimium-midi"
 version = "4.1.5"
 dependencies = [
  "atomic_float",
- "bincode",
  "midir",
  "mimium-lang",
  "mimium-plugin-macros",
  "mimium-test",
  "wmidi",
+]
+
+[[package]]
+name = "mimium-plugin-fixture"
+version = "4.1.5"
+dependencies = [
+ "mimium-lang",
+ "mimium-plugin-macros",
 ]
 
 [[package]]
@@ -2428,7 +2413,6 @@ dependencies = [
 name = "mimium-symphonia"
 version = "4.1.5"
 dependencies = [
- "bincode",
  "mimium-audiodriver",
  "mimium-lang",
  "mimium-plugin-macros",

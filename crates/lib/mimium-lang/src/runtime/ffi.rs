@@ -19,7 +19,7 @@
 //! *   The `extern "C"` calling convention and `#[repr(C)]` layout guarantee
 //!     ABI stability across dynamic libraries and across languages.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 // -------------------------------------------------------------------------
 // Core FFI types
@@ -35,7 +35,10 @@ pub struct RuntimeHandle {
     /// Opaque pointer to the concrete runtime (VM `Machine`, WASM store, …).
     pub(crate) runtime_ptr: *mut c_void,
     /// Static function table.
-    pub(crate) vtable: &'static RuntimeVTable,
+    ///
+    /// This is not a reference, because the table of an older host can be smaller than
+    /// `RuntimeVTable` in a newer plugin. Access only single fields.
+    pub(crate) vtable: *const RuntimeVTable,
 }
 
 /// Function-pointer table for generic runtime operations.
@@ -45,8 +48,16 @@ pub struct RuntimeHandle {
 ///
 /// Note: Time and sample rate are not included here as they are managed at
 /// the driver level and passed through `on_sample` callbacks when needed.
+///
+/// The table is part of the [plugin ABI](crate::plugin::loader::PLUGIN_ABI). New functions
+/// can only be added at the end, and a plugin has to check that they are within `size`,
+/// because the host can be older than the plugin. For the same reason, it must not make a
+/// reference to the whole table.
 #[repr(C)]
 pub struct RuntimeVTable {
+    /// Size of the table in bytes in the version of the host.
+    pub size: usize,
+
     /// Read a float argument at `idx` (0-based, relative to the current
     /// call frame).
     pub get_arg_f64: unsafe extern "C" fn(rt: *mut c_void, idx: u32) -> f64,
@@ -56,10 +67,12 @@ pub struct RuntimeVTable {
 
     /// Read a string argument at `idx`.
     ///
-    /// Returns a pointer to a null-terminated UTF-8 string that is valid for
+    /// Returns a pointer to UTF-8 text without a terminator, and writes its
+    /// length in bytes to `out_len`.  The host owns the text, which is valid for
     /// the duration of the current plugin call.  Returns null when the index
     /// is out of bounds.
-    pub get_arg_string: unsafe extern "C" fn(rt: *mut c_void, idx: u32) -> *const c_char,
+    pub get_arg_string:
+        unsafe extern "C" fn(rt: *mut c_void, idx: u32, out_len: *mut usize) -> *const u8,
 
     /// Read a raw `u64` argument at position `idx`.
     ///
@@ -85,6 +98,24 @@ pub struct RuntimeVTable {
     pub execute_closure: unsafe extern "C" fn(rt: *mut c_void, closure_handle: u64) -> i64,
 }
 
+// The layouts below are part of the plugin ABI. See `PLUGIN_ABI` before changing them.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+
+    assert!(size_of::<RuntimeHandle>() == 16);
+    assert!(offset_of!(RuntimeHandle, runtime_ptr) == 0);
+    assert!(offset_of!(RuntimeHandle, vtable) == 8);
+
+    assert!(offset_of!(RuntimeVTable, size) == 0);
+    assert!(offset_of!(RuntimeVTable, get_arg_f64) == 8);
+    assert!(offset_of!(RuntimeVTable, set_return_f64) == 16);
+    assert!(offset_of!(RuntimeVTable, get_arg_string) == 24);
+    assert!(offset_of!(RuntimeVTable, get_arg_raw) == 32);
+    assert!(offset_of!(RuntimeVTable, resolve_closure) == 40);
+    assert!(offset_of!(RuntimeVTable, execute_closure) == 48);
+};
+
 // SAFETY: RuntimeHandle is only accessed on a single thread at a time (the
 // audio thread or the main thread) and every raw pointer it contains is
 // thread-confined in practice.
@@ -105,36 +136,33 @@ impl RuntimeHandle {
     pub unsafe fn new(runtime_ptr: *mut c_void, vtable: &'static RuntimeVTable) -> Self {
         Self {
             runtime_ptr,
-            vtable,
+            vtable: &raw const *vtable,
         }
     }
 
     /// Read a `f64` argument at position `idx`.
     #[inline]
     pub fn get_arg_f64(&self, idx: u32) -> f64 {
-        unsafe { (self.vtable.get_arg_f64)(self.runtime_ptr, idx) }
+        unsafe { ((*self.vtable).get_arg_f64)(self.runtime_ptr, idx) }
     }
 
     /// Write a `f64` return value at position `idx`.
     #[inline]
     pub fn set_return_f64(&mut self, idx: u32, value: f64) {
-        unsafe { (self.vtable.set_return_f64)(self.runtime_ptr, idx, value) }
+        unsafe { ((*self.vtable).set_return_f64)(self.runtime_ptr, idx, value) }
     }
 
     /// Read a string argument at position `idx`.
     ///
     /// Returns `None` when the vtable function returns a null pointer.
     pub fn get_arg_string(&self, idx: u32) -> Option<String> {
-        let ptr = unsafe { (self.vtable.get_arg_string)(self.runtime_ptr, idx) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { std::ffi::CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        }
+        let mut len = 0;
+        let ptr = unsafe { ((*self.vtable).get_arg_string)(self.runtime_ptr, idx, &mut len) };
+        (!ptr.is_null()).then(|| {
+            // SAFETY: The host returned `len` bytes that are valid during this call.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        })
     }
 
     /// Read a raw `u64` stack value at position `idx`.
@@ -143,14 +171,14 @@ impl RuntimeHandle {
     /// interpreting the value as a typed quantity.
     #[inline]
     pub fn get_arg_raw(&self, idx: u32) -> u64 {
-        unsafe { (self.vtable.get_arg_raw)(self.runtime_ptr, idx) }
+        unsafe { ((*self.vtable).get_arg_raw)(self.runtime_ptr, idx) }
     }
 
     /// Resolve a heap-allocated closure handle into an executable closure
     /// identifier.
     #[inline]
     pub fn resolve_closure(&self, heap_handle: u64) -> u64 {
-        unsafe { (self.vtable.resolve_closure)(self.runtime_ptr, heap_handle) }
+        unsafe { ((*self.vtable).resolve_closure)(self.runtime_ptr, heap_handle) }
     }
 
     /// Execute a resolved closure and release its resources.
@@ -158,6 +186,6 @@ impl RuntimeHandle {
     /// Returns 0 on success.
     #[inline]
     pub fn execute_closure(&mut self, closure_handle: u64) -> i64 {
-        unsafe { (self.vtable.execute_closure)(self.runtime_ptr, closure_handle) }
+        unsafe { ((*self.vtable).execute_closure)(self.runtime_ptr, closure_handle) }
     }
 }

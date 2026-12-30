@@ -20,8 +20,8 @@ use thiserror::Error;
 use crate::ast::Expr;
 use crate::ast::program::{ModuleInfo, resolve_qualified_path};
 use crate::compiler::intrinsics;
-use crate::interner::{ExprNodeId, Symbol, ToSymbol};
-use crate::pattern::Pattern;
+use crate::interner::{ExprNodeId, Symbol, ToSymbol, TypeNodeId};
+use crate::pattern::{Pattern, TypedId, TypedPattern};
 use crate::utils::error::ReportableError;
 use crate::utils::metadata::Location;
 
@@ -204,6 +204,8 @@ struct ResolveContext<'a> {
     known_names: &'a HashSet<Symbol>,
     /// Current module context for relative path resolution
     current_module_context: Vec<Symbol>,
+    /// Whether the current expression is a global declaration, not a part of its body
+    is_global: bool,
     /// File path for error reporting
     file_path: PathBuf,
     /// Accumulated errors
@@ -222,6 +224,7 @@ impl<'a> ResolveContext<'a> {
             module_info,
             known_names,
             current_module_context: Vec::new(),
+            is_global: true,
             file_path,
             errors: Vec::new(),
             local_bindings: Vec::new(),
@@ -261,29 +264,44 @@ impl<'a> ResolveContext<'a> {
             .any(|scope| scope.contains(&name))
     }
 
-    /// Try to resolve a simple variable name through wildcard imports.
-    /// Returns the first matching mangled name if found.
-    fn resolve_through_wildcards(&self, name: Symbol) -> Option<Symbol> {
-        for base in &self.module_info.wildcard_imports {
-            let mangled = if base.as_str().is_empty() {
-                name
-            } else {
-                format!("{}${}", base.as_str(), name.as_str()).to_symbol()
-            };
-
-            if self.name_exists(&mangled) {
-                // Check visibility - only allow public members through wildcards
-                if let Some(&is_public) = self.module_info.visibility_map.get(&mangled) {
-                    if is_public {
-                        return Some(mangled);
-                    }
-                } else {
-                    // If not in visibility map, treat as accessible
-                    return Some(mangled);
-                }
-            }
+    /// Convert the value bound by a declaration.
+    ///
+    /// The value of a global declaration is in `module_context`, and local ones stay in the
+    /// module of the function that contains them.
+    fn convert_bound_value(
+        &mut self,
+        value: ExprNodeId,
+        module_context: Option<&Vec<Symbol>>,
+    ) -> ExprNodeId {
+        if !self.is_global {
+            return convert_expr(self, value);
         }
-        None
+        let context = module_context.cloned().unwrap_or_default();
+        let outer_context = std::mem::replace(&mut self.current_module_context, context);
+        self.is_global = false;
+        let converted = convert_expr(self, value);
+        self.is_global = true;
+        self.current_module_context = outer_context;
+        converted
+    }
+
+    /// Resolve the type names in the annotation of a declaration.
+    fn convert_bound_type(
+        &self,
+        ty: TypeNodeId,
+        module_context: Option<&Vec<Symbol>>,
+    ) -> TypeNodeId {
+        let context = match module_context {
+            Some(context) if self.is_global => context,
+            _ => &self.current_module_context,
+        };
+        self.module_info.resolve_type_names(context, ty)
+    }
+
+    /// Check if an imported name is a private member of a module outside of the current one.
+    fn is_inaccessible(&self, mangled: Symbol) -> bool {
+        self.module_info.visibility_map.get(&mangled) == Some(&false)
+            && !self.is_within_module_hierarchy(&extract_path_from_mangled(mangled))
     }
 
     /// Check if the resolved path is within the same module hierarchy as current context.
@@ -336,28 +354,20 @@ fn convert_expr(ctx: &mut ResolveContext, e_id: ExprNodeId) -> ExprNodeId {
         Expr::Var(name) => convert_var(ctx, name, loc),
         Expr::QualifiedVar(path) => convert_qualified_var(ctx, &path.segments, loc),
 
-        // Update module context when entering a LetRec (function definition)
         Expr::LetRec(id, body, then) => {
-            let name = id.id;
-            // Save current context
-            let prev_context = std::mem::take(&mut ctx.current_module_context);
-
             ctx.push_scope();
-            ctx.bind_local(name);
+            ctx.bind_local(id.id);
 
-            // Update context if this function has a module context
-            if let Some(new_context) = ctx.module_info.module_context_map.get(&name) {
-                ctx.current_module_context = new_context.clone();
-            }
-
-            let new_body = convert_expr(ctx, body);
-
-            // Restore context
-            ctx.current_module_context = prev_context;
-
+            let module_info = ctx.module_info;
+            let module_context = module_info
+                .module_context_map
+                .get(&id.id)
+                .or_else(|| module_info.variable_context_map.get(&id.ty));
+            let ty = ctx.convert_bound_type(id.ty, module_context);
+            let new_body = ctx.convert_bound_value(body, module_context);
             let new_then = then.map(|t| convert_expr(ctx, t));
             ctx.pop_scope();
-            Expr::LetRec(id, new_body, new_then).into_id(loc)
+            Expr::LetRec(TypedId { ty, ..id }, new_body, new_then).into_id(loc)
         }
 
         // Recursively process other expression types
@@ -370,14 +380,10 @@ fn convert_expr(ctx: &mut ResolveContext, e_id: ExprNodeId) -> ExprNodeId {
             Expr::Proj(new_e, idx).into_id(loc)
         }
         Expr::Let(pat, body, then) => {
-            let prev_context = std::mem::take(&mut ctx.current_module_context);
-            if let Some(module_context) = find_pattern_module_context(ctx, &pat.pat) {
-                ctx.current_module_context = module_context;
-            } else {
-                ctx.current_module_context = prev_context.clone();
-            }
-
-            let new_body = convert_expr(ctx, body);
+            let module_info = ctx.module_info;
+            let module_context = module_info.variable_context_map.get(&pat.ty);
+            let ty = ctx.convert_bound_type(pat.ty, module_context);
+            let new_body = ctx.convert_bound_value(body, module_context);
             let new_then = then.map(|t| {
                 ctx.push_scope();
                 ctx.bind_pattern_locals(&pat.pat);
@@ -386,16 +392,26 @@ fn convert_expr(ctx: &mut ResolveContext, e_id: ExprNodeId) -> ExprNodeId {
                 converted
             });
 
-            ctx.current_module_context = prev_context;
-            Expr::Let(pat, new_body, new_then).into_id(loc)
+            Expr::Let(TypedPattern { ty, ..pat }, new_body, new_then).into_id(loc)
         }
         Expr::Lambda(params, r_type, body) => {
+            // Default values are evaluated outside of the function, so they are
+            // resolved before the parameters come into scope.
+            let params: Vec<_> = params
+                .into_iter()
+                .map(|param| TypedId {
+                    default_value: param.default_value.map(|e| convert_expr(ctx, e)),
+                    ty: ctx.convert_bound_type(param.ty, None),
+                    ..param
+                })
+                .collect();
             ctx.push_scope();
             for param in &params {
                 ctx.bind_local(param.id);
             }
             let new_body = convert_expr(ctx, body);
             ctx.pop_scope();
+            let r_type = r_type.map(|ty| ctx.convert_bound_type(ty, None));
             Expr::Lambda(params, r_type, new_body).into_id(loc)
         }
         Expr::Apply(fun, args) => {
@@ -520,22 +536,6 @@ fn convert_expr(ctx: &mut ResolveContext, e_id: ExprNodeId) -> ExprNodeId {
     }
 }
 
-fn find_pattern_module_context(
-    ctx: &ResolveContext,
-    pat: &crate::pattern::Pattern,
-) -> Option<Vec<Symbol>> {
-    match pat {
-        Pattern::Single(name) => ctx.module_info.module_context_map.get(name).cloned(),
-        Pattern::Tuple(items) => items
-            .iter()
-            .find_map(|item| find_pattern_module_context(ctx, item)),
-        Pattern::Record(fields) => fields
-            .iter()
-            .find_map(|(_, item)| find_pattern_module_context(ctx, item)),
-        Pattern::Placeholder | Pattern::Error => None,
-    }
-}
-
 fn bind_match_pattern_locals(ctx: &mut ResolveContext, pat: &crate::ast::MatchPattern) {
     use crate::ast::MatchPattern;
     match pat {
@@ -555,18 +555,6 @@ fn bind_match_pattern_locals(ctx: &mut ResolveContext, pat: &crate::ast::MatchPa
         }
         MatchPattern::Wildcard | MatchPattern::Literal(_) => {}
     }
-}
-
-fn resolve_alias_chain(module_info: &ModuleInfo, symbol: Symbol) -> Symbol {
-    let mut current = symbol;
-    let mut visited = HashSet::new();
-    while visited.insert(current) {
-        match module_info.use_alias_map.get(&current).copied() {
-            Some(next) if next != current => current = next,
-            _ => break,
-        }
-    }
-    current
 }
 
 fn is_core_intrinsic_name(name: Symbol) -> bool {
@@ -622,33 +610,27 @@ fn convert_var(ctx: &mut ResolveContext, name: Symbol, loc: Location) -> ExprNod
         return Expr::Var(relative_mangled).into_id(loc);
     }
 
-    // Check if this is a use alias (explicit `use foo::bar` or `use foo::bar as alias`)
-    if ctx.module_info.use_alias_map.contains_key(&name) {
-        let mangled_name = resolve_alias_chain(ctx.module_info, name);
-        // Check visibility
-        if let Some(&is_public) = ctx.module_info.visibility_map.get(&mangled_name)
-            && !is_public
-            && !ctx.is_within_module_hierarchy(&extract_path_from_mangled(mangled_name))
+    // Try the names imported by the `use` statements of the current module.
+    if let Some(import) =
+        ctx.module_info
+            .resolve_import(&ctx.current_module_context, name, &|name| {
+                ctx.name_exists(&name)
+            })
+    {
+        if let Some(inaccessible) = [import.imported, import.definition]
+            .into_iter()
+            .find(|mangled| ctx.is_inaccessible(*mangled))
         {
-            let parts: Vec<&str> = mangled_name.as_str().split('$').collect();
-            let module_path: Vec<Symbol> = parts[..parts.len() - 1]
-                .iter()
-                .map(|s| s.to_symbol())
-                .collect();
-            let member = parts.last().unwrap().to_symbol();
+            let path = extract_path_from_mangled(inaccessible);
+            let (member, module_path) = path.split_last().expect("path must not be empty");
             ctx.errors.push(Error::PrivateMemberAccess {
-                module_path,
-                member,
+                module_path: module_path.to_vec(),
+                member: *member,
                 location: loc.clone(),
             });
             // Continue with the resolved name despite the error
         }
-        return Expr::Var(mangled_name).into_id(loc);
-    }
-
-    // Try wildcard resolution
-    if let Some(mangled) = ctx.resolve_through_wildcards(name) {
-        return Expr::Var(mangled).into_id(loc);
+        return Expr::Var(import.definition).into_id(loc);
     }
 
     // Keep as-is - will be resolved by type checker (local variable or error)
@@ -668,28 +650,19 @@ fn convert_qualified_var(
         return Expr::Var(*name).into_id(loc);
     }
 
-    // Build mangled name for absolute path
-    let mangled_name = if segments.len() == 1 {
-        segments[0]
-    } else {
-        segments
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("$")
-            .to_symbol()
+    if let [name] = segments {
+        return convert_var(ctx, *name, loc);
+    }
+
+    let find_definition = |mangled: Symbol| {
+        ctx.module_info
+            .find_definition(mangled, &|name| ctx.name_exists(&name))
     };
-
-    // Try to resolve the path with relative fallback
-    let (resolved_name, resolved_path) = resolve_qualified_path(
-        segments,
-        mangled_name,
-        &ctx.current_module_context,
-        |name| ctx.name_exists(name),
-    );
-
-    // Check if it's a re-exported alias
-    let lookup_name = resolve_alias_chain(ctx.module_info, resolved_name);
+    let (resolved_name, resolved_path) =
+        resolve_qualified_path(segments, &ctx.current_module_context, |mangled| {
+            find_definition(mangled).is_some()
+        });
+    let lookup_name = find_definition(resolved_name).unwrap_or(resolved_name);
 
     // Check visibility for module members
     if resolved_path.len() > 1
@@ -717,9 +690,17 @@ fn extract_path_from_mangled(mangled: Symbol) -> Vec<Symbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::program::QualifiedPath;
-    use crate::pattern::TypedPattern;
+    use crate::ast::program::{QualifiedPath, WildcardImport};
     use crate::types::Type;
+
+    /// `use module::*` at the root
+    fn import_all(module: &str) -> WildcardImport {
+        WildcardImport {
+            scope: "".to_symbol(),
+            base: module.to_symbol(),
+            is_public: false,
+        }
+    }
 
     fn make_loc() -> Location {
         Location {
@@ -799,7 +780,7 @@ mod tests {
     fn test_wildcard_resolution() {
         let loc = make_loc();
         let mut module_info = ModuleInfo::default();
-        module_info.wildcard_imports.push("mymod".to_symbol());
+        module_info.wildcard_imports.push(import_all("mymod"));
         module_info
             .visibility_map
             .insert("mymod$helper".to_symbol(), true);
@@ -820,7 +801,7 @@ mod tests {
     fn test_local_binding_shadows_wildcard_import() {
         let loc = make_loc();
         let mut module_info = ModuleInfo::default();
-        module_info.wildcard_imports.push("core".to_symbol());
+        module_info.wildcard_imports.push(import_all("core"));
         module_info
             .visibility_map
             .insert("core$mix".to_symbol(), true);
@@ -855,7 +836,7 @@ mod tests {
     fn test_parent_module_symbol_shadows_wildcard_import() {
         let loc = make_loc();
         let mut module_info = ModuleInfo::default();
-        module_info.wildcard_imports.push("filter".to_symbol());
+        module_info.wildcard_imports.push(import_all("filter"));
         module_info
             .visibility_map
             .insert("filter$allpass".to_symbol(), true);
@@ -895,10 +876,56 @@ mod tests {
     }
 
     #[test]
+    fn test_param_default_value_is_resolved_outside_of_params() {
+        let loc = make_loc();
+        let unknownty = Type::Unknown.into_id_with_location(loc.clone());
+        let mut module_info = ModuleInfo::default();
+        module_info
+            .use_alias_map
+            .insert("x".to_symbol(), "mymod$x".to_symbol());
+
+        let sub = Expr::QualifiedVar(QualifiedPath::new(vec![
+            intrinsics::OP_INTRINSIC_MARKER_NS.to_symbol(),
+            intrinsics::SUB.to_symbol(),
+        ]))
+        .into_id(loc.clone());
+        let x = Expr::Var("x".to_symbol()).into_id(loc.clone());
+        let default_value = Expr::Apply(sub, vec![x, x]).into_id(loc.clone());
+        // |x = x - x| x
+        let expr = Expr::Lambda(
+            vec![TypedId::with_default(
+                "x".to_symbol(),
+                unknownty,
+                default_value,
+            )],
+            None,
+            x,
+        )
+        .into_id(loc);
+
+        let (result, errors) =
+            convert_qualified_names(expr, &module_info, &[], PathBuf::from("/test"));
+
+        assert!(errors.is_empty());
+        let Expr::Lambda(params, _, body) = result.to_expr() else {
+            panic!("expected lambda expression");
+        };
+        assert!(matches!(body.to_expr(), Expr::Var(name) if name.as_str() == "x"));
+        let Some(Expr::Apply(fun, args)) = params[0].default_value.map(|e| e.to_expr()) else {
+            panic!("expected a default value with an application");
+        };
+        assert!(matches!(fun.to_expr(), Expr::Var(name) if name.as_str() == intrinsics::SUB));
+        assert!(
+            args.iter()
+                .all(|e| matches!(e.to_expr(), Expr::Var(name) if name.as_str() == "mymod$x"))
+        );
+    }
+
+    #[test]
     fn test_wildcard_not_resolved_when_name_not_exists() {
         let loc = make_loc();
         let mut module_info = ModuleInfo::default();
-        module_info.wildcard_imports.push("mymod".to_symbol());
+        module_info.wildcard_imports.push(import_all("mymod"));
         // mymod$helper is NOT in visibility_map and NOT in known_names
 
         let expr = Expr::Var("helper".to_symbol()).into_id(loc.clone());

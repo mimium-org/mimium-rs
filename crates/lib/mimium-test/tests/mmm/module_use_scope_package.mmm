@@ -1,0 +1,14 @@
+// Loaded by module_use_scope_external.mmm, which has a module of the same name as this submodule
+mod module_use_scope_util {
+    pub fn value(){ 1.0 }
+    pub fn shared(){ 10.0 }
+}
+mod imported {
+    pub fn local_or_imported(){ 2.0 }
+}
+use imported::*
+pub use module_use_scope_util::*
+
+pub fn total(){
+    module_use_scope_util::value() + local_or_imported()
+}

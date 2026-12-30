@@ -283,6 +283,23 @@ fn parameter_pack_record_fail2() {
     let res = run_error_test("parameter_pack_record_fail2.mmm", false);
     assert_eq!(res.len(), 1);
 }
+#[test]
+fn all_defaults_call_missing_fail() {
+    let res = run_error_test("all_defaults_call_missing_fail.mmm", false);
+    assert!(!res.is_empty());
+}
+#[test]
+fn omitted_default_args_fail() {
+    let sole_param = run_error_test("omitted_default_arg_fail.mmm", false);
+    assert!(!sole_param.is_empty());
+    let all_params = run_error_test("omitted_default_args_fail.mmm", false);
+    assert!(!all_params.is_empty());
+}
+#[test]
+fn incomplete_record_missing_field_fail() {
+    let res = run_error_test("incomplete_record_missing_field_fail.mmm", false);
+    assert_eq!(res.len(), 1);
+}
 
 #[test]
 fn record_field_not_exist_fail() {
@@ -462,6 +479,63 @@ fn module_use_private_fail() {
         "Expected 'is private' error message, got: {:?}",
         res[0].get_message()
     );
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope() {
+    let res = run_file_test_mono("module_use_scope.mmm", 1).unwrap();
+    // functions (1 + 1 + 20) + variables (1 + 20) + types (3 + 4 + 10)
+    assert_eq!(res, vec![60.0]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope_external() {
+    let res = run_file_test_mono("module_use_scope_external.mmm", 1).unwrap();
+    // total (1 + 2) + shared 10
+    assert_eq!(res, vec![13.0]);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_scope_fail() {
+    let errs = run_error_test("module_use_scope_fail.mmm", false);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].get_message().contains("\"foo\" not found"));
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_not_found_fail() {
+    let (_, src) = load_src("module_use_not_found_fail.mmm");
+    let errs = run_error_test("module_use_not_found_fail.mmm", false);
+    let actual = errs
+        .iter()
+        .map(|err| {
+            let (location, _) = err.get_labels().remove(0);
+            (err.get_message(), &src[location.span])
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        (
+            "Member \"nothing\" is not found in module \"osc\"",
+            "use osc::nothing",
+        ),
+        (
+            "Member \"missing\" is not found in module \"osc\"",
+            "use osc::{phasor, missing}",
+        ),
+        (
+            "Module \"nowhere\" is not found in module \"osc\"",
+            "use osc::nowhere::*",
+        ),
+    ]
+    .map(|(message, span)| (message.to_string(), span));
+    assert_eq!(actual, expected);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn module_use_existing() {
+    let res = run_file_test_mono("module_use_existing.mmm", 1).unwrap();
+    // scaled(2) + two() + one() = 6 + 2 + 1
+    assert_eq!(res, vec![9.0]);
 }
 
 // #[wasm_bindgen_test(unsupported = test)]

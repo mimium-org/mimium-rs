@@ -1,0 +1,25 @@
+// @test {"times":3,"stereo":true,"expected":[1.0, 1.5, 2.0, 1.5, 3.0, 1.5],"web":true}
+
+// Fields of an incomplete record can contain operators, `self` and patterns in `let`.
+fn f(a, b, c=0.5){
+    a + b + c
+}
+fn add_offset(x, offset=0){
+    x + offset
+}
+fn counter(){
+    add_offset({x = self + 1, ..})
+}
+
+fn dsp(){
+    let x = 2.0
+    let sum = f({
+        a = -1.0,
+        b = {
+            let (p, _q) = (x*1.0, 5.0)
+            p
+        },
+        ..
+    })
+    (counter(), sum)
+}

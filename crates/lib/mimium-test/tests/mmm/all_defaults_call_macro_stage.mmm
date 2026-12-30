@@ -1,0 +1,11 @@
+// @test {"times":1,"stereo":false,"expected":[5.0],"web":true}
+
+// The call keeps its default value when the program goes through macro expansion.
+#stage(macro)
+fn one(){ `{ 1.0 } }
+#stage(main)
+fn single(a=4){ a }
+
+fn dsp(){
+    single({..}) + one!()
+}

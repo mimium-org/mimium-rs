@@ -1,5 +1,38 @@
 # CHANGELOG
 
+## v4.2.0
+
+### Fixed bugs
+
+- The plugins in the release archives, and those installed by `scripts/install_local_artifacts.sh`, have the file names that `mimium-cli` looks for, such as `libmimium_midi.so`. Previously they were never loaded.
+- Default values of parameters can contain operators and qualified names, such as `fn f(x, min=-0.7)`, also in programs without macros. Such programs panicked the compiler, for example with only `use drive::clamp`.
+- Calls with an incomplete record, such as `f({a = 1.0, ..})`, now fill in the default values of the omitted parameters. The VM returned wrong values and WASM made an invalid module.
+- `f({..})` now also works for a function whose only parameter has a default value.
+- Operators and `self` in an incomplete record, such as `f({a = -1.0, ..})`, no longer panic the compiler.
+- Leaving out a parameter without a default value, or giving a field twice, in an incomplete record is now a compile error.
+- Macros of dynamic plugins that return a record, such as `Sampler_mono!`, no longer fail on the VM with an error that an existing field does not exist(#220).
+- MIDI input now works in `mimium-cli`. The dynamically loaded MIDI plugin never connected to a device, and its functions returned 0 on the WASM backend(#220).
+- The 16th MIDI channel is no longer ignored.
+- WASM: runtime functions of dynamic plugins are now called. They can take strings and return tuples and records(#220).
+- WASM: programs with more than 64 words of state no longer return wrong values when functions return tuples or records.
+- Importing a name or a module that does not exist, such as `use osc::nothing`, is now a compile error at the `use` statement, even if the name is never used.
+
+### New features
+
+- `mimium-cli --plugin-dir <DIR>` loads all dynamic plugins in a directory, in addition to those that come with mimium. It fails if one of them cannot be loaded. A plugin that cannot be initialized on this computer is left out with a warning.
+- The release archives contain the license notices of the libraries used in the binaries(#215).
+
+### Changed behavior
+
+- Dynamic plugins now have an ABI number, and work with every version of mimium that has the same number, whichever version of the Rust compiler was used. Other plugins, including all plugins built for v4.1.5 or older, are rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the number(#220).
+- For plugin authors: runtime functions listed in `mimium_export_plugin!` now need `#[mimium_plugin_fn]`, which also accepts `String` arguments(#220).
+- For plugin authors: `mimium_export_plugin!` accepts `after_main`, a method that is called after `main` was executed(#220).
+- For plugin authors: macros of dynamic plugins can now return only literals, variables, calls, lambdas, tuples and records, and cannot inspect code that they receive. Types and code are serialized instead of sharing the interner of the host(#220).
+- Names imported by `use` are now visible only in the module that contains the statement, including the modules nested in it in the same file. Previously they were visible in the whole program, so that modules importing different functions with the same name conflicted. Code that relied on names imported by another module, such as `phasor` after only `use drive::*`, needs its own `use`. `pub use` still exports names, now also for `pub use foo::*`.
+- Paths such as `util::f` now refer to a submodule `util` of the current module before a top-level module with the same name.
+- `use foo::...` is now a compile error when `foo` is already loaded from a different file with different content. Previously the functions of the file loaded first were used silently. `mod foo` loads a file as a submodule instead.
+- `mimium-cli` prints information messages with the prefix `[I]` instead of `[*]`(#215).
+
 ## v4.1.5
 
 ### Fixed bugs

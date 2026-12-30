@@ -1,0 +1,7 @@
+// The parameter that hides `single` has no default value.
+fn single(a=4){ a*2 }
+fn apply(single){ single({..}) + 1 }
+
+fn dsp(){
+    apply(|x| x*2)
+}

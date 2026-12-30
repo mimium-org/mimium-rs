@@ -1,0 +1,14 @@
+// @test {"times":1,"stereo":true,"expected":[107.0, 14.5],"web":true}
+
+// The default values fill the fields that `..` leaves out, whatever their position.
+fn f(a, b, c=0.5){
+    a + b + c
+}
+fn g(a=1, b=10, c=100){
+    a*100 + c + b*0
+}
+
+fn dsp(){
+    let nested = f({a = f({a = 0.5, b = 1.0, ..}), b = 3.5, ..})
+    (g({c = 1, b = 5, ..}) + nested, f({b = 4.0, a = 10.0, ..}))
+}

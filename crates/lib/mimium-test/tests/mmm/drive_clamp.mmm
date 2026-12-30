@@ -1,0 +1,7 @@
+// @test {"times":1,"stereo":false,"expected":[0.45],"web":true,"plugins":true}
+
+use drive::clamp
+
+fn dsp(){
+    clamp({input = 1.0}) + clamp(-1.0, -0.25, 0.25)
+}

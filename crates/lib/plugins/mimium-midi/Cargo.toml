@@ -21,7 +21,6 @@ midir = "0.10.0"
 mimium-lang = { workspace = true }
 mimium-plugin-macros = { workspace = true }
 wmidi = "4.0.10"
-bincode = { workspace = true }
 
 [dev-dependencies]
 mimium-test = { workspace = true }

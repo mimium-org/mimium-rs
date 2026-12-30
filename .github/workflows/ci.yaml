@@ -52,3 +52,33 @@ jobs:
       - name: Test VM and wasm backends
         shell: bash
         run: scripts/test_all_backends.sh
+      - name: Test plugins built with another version of Rust
+        if: runner.os == 'Linux'
+        env:
+          MIMIUM_TEST_PLUGIN_TOOLCHAIN: "1.90.0"
+        run: |
+          rustup toolchain install "$MIMIUM_TEST_PLUGIN_TOOLCHAIN" --profile minimal
+          cargo test -p mimium-lang --test plugin_loader_test -- --test-threads=1
+
+  # Finds dependencies whose license is not reviewed yet, before they break a release.
+  third_party_licenses:
+    name: "third-party licenses"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Generate the notices of all release targets
+        shell: bash
+        run: |
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            scripts/generate_third_party_licenses.sh "$target" "third-party-licenses/$target"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-licenses
+          path: third-party-licenses

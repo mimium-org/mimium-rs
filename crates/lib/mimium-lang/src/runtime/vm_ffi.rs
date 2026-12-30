@@ -8,7 +8,7 @@
 //! `*mut c_void` back to `&mut Machine` and delegates to the existing Machine
 //! API.
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::c_void;
 
 use super::ffi::{RuntimeHandle, RuntimeVTable};
 use super::vm::Machine;
@@ -27,23 +27,21 @@ unsafe extern "C" fn vm_set_return_f64(rt: *mut c_void, idx: u32, value: f64) {
     machine.set_stack(idx as i64, Machine::to_value(value));
 }
 
-unsafe extern "C" fn vm_get_arg_string(rt: *mut c_void, idx: u32) -> *const c_char {
+unsafe extern "C" fn vm_get_arg_string(
+    rt: *mut c_void,
+    idx: u32,
+    out_len: *mut usize,
+) -> *const u8 {
     let machine = unsafe { &*(rt as *const Machine) };
-    let raw = machine.get_stack(idx as i64);
-    let string_idx = raw as usize;
-    match machine.prog.strings.get(string_idx) {
-        Some(s) => {
-            // The returned pointer must outlive the current plugin call.
-            // We leak a CString here; in a production build the caller or a
-            // per-call arena should free it.  For now this is acceptable
-            // because string arguments are rare and short-lived.
-            match CString::new(s.as_str()) {
-                Ok(cs) => cs.into_raw() as *const c_char,
-                Err(_) => std::ptr::null(),
-            }
-        }
-        None => std::ptr::null(),
-    }
+    let string_idx = machine.get_stack(idx as i64) as usize;
+    machine
+        .prog
+        .strings
+        .get(string_idx)
+        .map_or(std::ptr::null(), |text| {
+            unsafe { *out_len = text.len() };
+            text.as_ptr()
+        })
 }
 
 unsafe extern "C" fn vm_get_arg_raw(rt: *mut c_void, idx: u32) -> u64 {
@@ -71,6 +69,7 @@ unsafe extern "C" fn vm_execute_closure(rt: *mut c_void, closure_handle: u64) ->
 
 /// Static vtable for the native VM.
 pub static VM_RUNTIME_VTABLE: RuntimeVTable = RuntimeVTable {
+    size: size_of::<RuntimeVTable>(),
     get_arg_f64: vm_get_arg_f64,
     set_return_f64: vm_set_return_f64,
     get_arg_string: vm_get_arg_string,

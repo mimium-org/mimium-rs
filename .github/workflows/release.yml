@@ -59,6 +59,12 @@ jobs:
           cargo build -p mimium-bintools --release --bins
           cargo build --release -p mimium-midi -p mimium-symphonia -p mimium-guitools -F mimium-midi/dynamic-plugin-abi -F mimium-symphonia/dynamic-plugin-abi
 
+      - name: Generate third-party license notices
+        shell: bash
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          scripts/generate_third_party_licenses.sh "${{ matrix.target }}" third-party-licenses
+
       - name: Package release (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -82,14 +88,15 @@ jobs:
           cp "target/release/mimium-language-server-worker" "$pkg_root/"
           cp "target/release/mimium-fmt" "$pkg_root/"
 
-          cp "target/release/libmimium_midi.${plugin_ext}" "$pkg_root/mimium-midi.${plugin_ext}"
-          cp "target/release/libmimium_symphonia.${plugin_ext}" "$pkg_root/mimium-symphonia.${plugin_ext}"
-          cp "target/release/libmimium_guitools.${plugin_ext}" "$pkg_root/mimium-guitools.${plugin_ext}"
+          cp "target/release/libmimium_midi.${plugin_ext}" "$pkg_root/"
+          cp "target/release/libmimium_symphonia.${plugin_ext}" "$pkg_root/"
+          cp "target/release/libmimium_guitools.${plugin_ext}" "$pkg_root/"
 
           cp -R lib "$pkg_root/lib"
           cp -R examples "$pkg_root/examples"
           cp Readme.md "$pkg_root/Readme.md"
           cp LICENSE "$pkg_root/LICENSE"
+          cp third-party-licenses/* "$pkg_root/"
 
           zip -r "${pkg_root}.zip" "$pkg_root"
 
@@ -110,16 +117,24 @@ jobs:
           Copy-Item "target/release/mimium-language-server-worker.exe" "$pkgRoot/mimium-language-server-worker.exe"
           Copy-Item "target/release/mimium-fmt.exe" "$pkgRoot/mimium-fmt.exe"
 
-          Copy-Item "target/release/mimium_midi.dll" "$pkgRoot/mimium-midi.dll"
-          Copy-Item "target/release/mimium_symphonia.dll" "$pkgRoot/mimium-symphonia.dll"
-          Copy-Item "target/release/mimium_guitools.dll" "$pkgRoot/mimium-guitools.dll"
+          Copy-Item "target/release/mimium_midi.dll" "$pkgRoot/mimium_midi.dll"
+          Copy-Item "target/release/mimium_symphonia.dll" "$pkgRoot/mimium_symphonia.dll"
+          Copy-Item "target/release/mimium_guitools.dll" "$pkgRoot/mimium_guitools.dll"
 
           Copy-Item "lib" "$pkgRoot/lib" -Recurse
           Copy-Item "examples" "$pkgRoot/examples" -Recurse
           Copy-Item "Readme.md" "$pkgRoot/Readme.md"
           Copy-Item "LICENSE" "$pkgRoot/LICENSE"
+          Copy-Item "third-party-licenses/*" "$pkgRoot/"
 
           Compress-Archive -Path $pkgRoot -DestinationPath "$pkgRoot.zip"
+
+      - name: Check that the package loads its plugins
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: scripts/check_release_package.sh "mimium-${TAG}-${TARGET}"
 
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4

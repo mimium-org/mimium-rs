@@ -1,0 +1,17 @@
+// @test {"times":2,"stereo":true,"expected":[5.0, 21.0, 6.0, 21.0],"web":true}
+
+// `{..}` leaves out all arguments when every parameter has a default value, also
+// when there is only one parameter.
+fn three(){ 3 }
+fn single(a=4){ a }
+fn typed(a:float=-1.0*three()){ a*2 }
+fn record(p={x=3, y=4}){ p.x + p.y }
+fn pair(a=5, b=6){ (a, b) }
+fn sum(n=4){ if (n > 0) n + sum(n - 1) else 0 }
+fn counter(step=1){ self + step }
+
+fn dsp(){
+    let left = single({..}) + counter({..})
+    let right = single({..}) + typed({..}) + record({..}) + pair({..}).1 + sum({..})
+    (left, right)
+}

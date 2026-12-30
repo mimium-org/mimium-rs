@@ -63,7 +63,6 @@ crate-type = ["cdylib", "rlib"]   # cdylib for dynamic loading, rlib for static 
 [dependencies]
 mimium-lang = { workspace = true }
 mimium-plugin-macros = { workspace = true }
-bincode = { workspace = true }
 ```
 
 ### Step 1: Define Your Plugin Struct
@@ -109,8 +108,10 @@ The macro generates a companion wrapper method with the same name that has the l
 
 | Position | Supported Types |
 |----------|----------------|
-| Arguments | `f64` |
+| Arguments | `f64`, `String` |
 | Return | `f64`, `(f64, f64)`, `(f64, f64, f64)`, ... , `()` |
+
+A tuple can also be declared as a record in the type of the function. Records are laid out in the alphabetical order of their field names, so the tuple has to be in that order.
 
 ### Step 3: Implement `SystemPlugin`
 
@@ -179,7 +180,9 @@ The WASM backend compiles mimium code to WebAssembly and executes it via Wasmtim
 
 ### Audio Handle and `wasm_audio_handle`
 
-For plugins that provide runtime functions used on the audio thread, add a `wasm_audio_handle` section to `mimium_export_plugin!`. This generates an `into_wasm_plugin_fn_map()` method on your audio handle type, which converts it into a `WasmPluginFnMap` — a `HashMap<String, Arc<dyn Fn(&[f64]) -> Option<f64>>>` that the WASM runtime registers as host imports.
+For plugins that provide runtime functions used on the audio thread, add a `wasm_audio_handle` section to `mimium_export_plugin!`. This generates an `into_wasm_plugin_fn_map()` method on your audio handle type, which converts it into a `WasmPluginFnMap` — a map from names to `Arc<dyn Fn(&[f64]) -> Option<f64>>` that the WASM runtime registers as host imports.
+
+Dynamically loaded plugins do not need this. The host calls their functions in `runtime_functions` directly on both backends, and locks the plugin during each call.
 
 #### Pattern: Freeze + Audio Handle
 
@@ -351,6 +354,20 @@ For `type_infos` with stage 0, you can use either `ty_expr:` (inline type expres
 
 The WASM hooks mirror the native VM hooks but receive `&mut WasmEngine` instead of `&mut Machine`. Plugins can implement both sets of hooks to support both backends. If a plugin only needs to perform backend-agnostic work (e.g., connecting to MIDI devices), it can implement both `after_main` and `after_main_wasm` with the same logic, ignoring the engine parameter.
 
+### Dynamically Loaded Plugins
+
+The hooks of `SystemPlugin` are not called for dynamically loaded plugins. Instead, name a method in `mimium_export_plugin!`:
+
+```rust
+mimium_export_plugin! {
+    // ... (plugin_type, plugin_name, etc.)
+    after_main: connect,
+    // ...
+}
+```
+
+The method has the signature `fn(&mut self)`. It is called on both backends after `main` was executed and before audio starts, so it can use settings that the program made with runtime functions, such as the name of a MIDI port. See `mimium-midi` for an example.
+
 ---
 
 ## Dynamic Loading
@@ -361,13 +378,32 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 
 | Export | Purpose |
 |--------|---------|
+| `mimium_plugin_abi` | Returns the number of the plugin ABI |
 | `mimium_plugin_metadata` | Returns plugin name, version, and capability flags |
 | `mimium_plugin_create` | Constructs a plugin instance |
 | `mimium_plugin_destroy` | Drops and deallocates the plugin instance |
-| `mimium_plugin_set_interner` | Shares the host's symbol interner across the DLL boundary |
+| `mimium_plugin_after_main` | Called after `main` was executed (only if `after_main` is given) |
+| `mimium_plugin_free_buffer` | Releases a buffer returned by a macro function |
 | `mimium_plugin_get_function` | Dispatches a runtime function call by name |
-| `mimium_plugin_get_macro` | Dispatches a macro function call by name (bincode-serialized) |
+| `mimium_plugin_get_macro` | Dispatches a macro function call by name (serialized arguments and result) |
 | `mimium_plugin_get_type_infos` | Returns serialized type information for all exported functions |
+
+### ABI Compatibility
+
+The host loads a plugin only if both have the same ABI number, which `mimium-cli --print-plugin-abi` prints. The versions of mimium and of the Rust compiler do not matter, so a plugin keeps working with new releases of mimium until the number changes.
+
+A plugin can be newer than the host. If the host does not know an export yet, such as a hook, it does not call it.
+
+The documentation of `PLUGIN_ABI` in `mimium_lang::plugin::loader` describes which changes of `mimium-lang` need a new number.
+
+Runtime functions listed in `mimium_export_plugin!` need `#[mimium_plugin_fn]`. They access the host only through the function table of `RuntimeHandle`.
+
+### Macros of Dynamic Plugins
+
+The host and a dynamically loaded plugin do not share the interner. Arguments, results and types are serialized (see `mimium_lang::runtime::ffi_serde`), which restricts macros compared to statically linked plugins:
+
+- The returned code can contain only literals, variables, calls, lambdas without default values, tuples, complete records and the empty block. Other expressions are an error.
+- Code received as an argument is opaque. A macro can insert it into the returned code, but not inspect it, and it is valid only during that call.
 
 ### Plugin Discovery
 
@@ -381,6 +417,8 @@ Shared library files must follow the naming convention:
 - macOS: `libmimium_<name>.dylib`
 - Linux: `libmimium_<name>.so`
 - Windows: `mimium_<name>.dll`
+
+`mimium-cli --plugin-dir <DIR>` loads all plugins in another directory as well, before those above. The same naming convention applies. The option can be given several times. If several plugins have the same file name or define the same function, the one that is loaded first is used, so these plugins take precedence over those in the directories above. Plugins that mimium provides itself are left out with a warning: `guitools`, and `symphonia` on the WASM backend. It is an error if the directory does not exist, or if one of its plugins cannot be loaded. A plugin that cannot be initialized, for example because the computer has no MIDI system, is left out with a warning, so programs that do not use it still work.
 
 ---
 
@@ -404,7 +442,7 @@ impl MyPlugin {
 
 Use the `cc` crate or `bindgen` in your `build.rs` to compile and link C sources. The `#[mimium_plugin_fn]` wrapper ensures compatibility with both native VM and WASM backends.
 
-Writing a plugin entirely in C (implementing the C ABI exports directly) is possible but discouraged — it requires matching the exact layout of `mimium_plugin_*` functions, handling bincode serialization for macros, and managing the interner manually. The Rust wrapper approach avoids all of these pitfalls.
+Writing a plugin entirely in C (implementing the C ABI exports directly) is possible but discouraged — it requires matching the exact layout of `mimium_plugin_*` functions and handling the serialization for macros. The Rust wrapper approach avoids all of these pitfalls.
 
 ---
 
@@ -427,7 +465,7 @@ Example: `function!(vec![numeric!(), numeric!()], numeric!())` represents `(floa
 | Plugin | Key Features | Dynamic | WASM | Reference For |
 |--------|-------------|---------|------|---------------|
 | `mimium-scheduler` | Audio worker, WASM audio worker, lifecycle hooks | No | Yes | `SystemPlugin` with dual-backend audio workers |
-| `mimium-midi` | `#[mimium_plugin_fn]`, macros, `mimium_export_plugin!` | Yes | No | Dynamic loading, macro + runtime combination |
+| `mimium-midi` | `#[mimium_plugin_fn]`, macros, `after_main`, `mimium_export_plugin!` | Yes | Yes | Dynamic loading, macro + runtime combination |
 | `mimium-guitools` | Macros, `wasm_audio_handle`, GUI main loop | Yes | Yes | Full WASM integration, freeze pattern |
 | `mimium-symphonia` | UGen, sample playback | Yes | No | `UGenPlugin` pattern |
 

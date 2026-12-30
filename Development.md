@@ -115,6 +115,17 @@ The release workflow builds and packages binaries/plugins on GitHub Actions and 
 
 Do not forget re-merge commits on `main` into `dev` branch after main release is done.
 
+### Third-party licenses
+
+Each release archive contains the license notices of the software linked into the binaries: `THIRD_PARTY_LICENSES.txt` for the crates and `COPYRIGHT-rust-library.html` for the Rust standard library. To generate them locally, run the commands below.
+
+```sh
+cargo install cargo-about --version 0.9.3 --locked --features cli
+scripts/generate_third_party_licenses.sh aarch64-apple-darwin tmp/licenses
+```
+
+`about.toml` lists the accepted licenses, and the CI fails when a dependency has another one. Before accepting a new license, check that it allows distributing statically linked binaries under MPL-2.0. In particular, avoid GPL and LGPL. When a crate bundles material under a different license, such as fonts or C sources, add a `clarify` section for it.
+
 ## Versioning Strategy
 
 We generally follow the rules of [Semantic Versioning](https://semver.org/), but for software such as compilers, it is unclear whether a major update should be performed when destructive changes are included in the **language specification (syntax or semantics)** or when they are included in the **public API of the software toolchain (compiler and runtime)**. In mimium, minor upgrades may currently include changes that break compatibility with the software's public API. This is because there are still few use cases where this toolchain is integrated into other systems.
