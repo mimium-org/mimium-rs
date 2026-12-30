@@ -69,6 +69,7 @@ unsafe extern "C" fn vm_execute_closure(rt: *mut c_void, closure_handle: u64) ->
 
 /// Static vtable for the native VM.
 pub static VM_RUNTIME_VTABLE: RuntimeVTable = RuntimeVTable {
+    size: size_of::<RuntimeVTable>(),
     get_arg_f64: vm_get_arg_f64,
     set_return_f64: vm_set_return_f64,
     get_arg_string: vm_get_arg_string,

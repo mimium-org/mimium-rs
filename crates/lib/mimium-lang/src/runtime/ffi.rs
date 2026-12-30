@@ -45,8 +45,15 @@ pub struct RuntimeHandle {
 ///
 /// Note: Time and sample rate are not included here as they are managed at
 /// the driver level and passed through `on_sample` callbacks when needed.
+///
+/// The table is part of the [plugin ABI](crate::plugin::loader::PLUGIN_ABI). New functions
+/// can only be added at the end, and a plugin has to check that they are within `size`,
+/// because the host can be older than the plugin.
 #[repr(C)]
 pub struct RuntimeVTable {
+    /// Size of the table in bytes in the version of the host.
+    pub size: usize,
+
     /// Read a float argument at `idx` (0-based, relative to the current
     /// call frame).
     pub get_arg_f64: unsafe extern "C" fn(rt: *mut c_void, idx: u32) -> f64,
@@ -86,6 +93,24 @@ pub struct RuntimeVTable {
     /// Returns 0 on success.
     pub execute_closure: unsafe extern "C" fn(rt: *mut c_void, closure_handle: u64) -> i64,
 }
+
+// The layouts below are part of the plugin ABI. See `PLUGIN_ABI` before changing them.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+
+    assert!(size_of::<RuntimeHandle>() == 16);
+    assert!(offset_of!(RuntimeHandle, runtime_ptr) == 0);
+    assert!(offset_of!(RuntimeHandle, vtable) == 8);
+
+    assert!(offset_of!(RuntimeVTable, size) == 0);
+    assert!(offset_of!(RuntimeVTable, get_arg_f64) == 8);
+    assert!(offset_of!(RuntimeVTable, set_return_f64) == 16);
+    assert!(offset_of!(RuntimeVTable, get_arg_string) == 24);
+    assert!(offset_of!(RuntimeVTable, get_arg_raw) == 32);
+    assert!(offset_of!(RuntimeVTable, resolve_closure) == 40);
+    assert!(offset_of!(RuntimeVTable, execute_closure) == 48);
+};
 
 // SAFETY: RuntimeHandle is only accessed on a single thread at a time (the
 // audio thread or the main thread) and every raw pointer it contains is

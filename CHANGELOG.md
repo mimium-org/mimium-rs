@@ -19,7 +19,7 @@
 
 ### Changed behavior
 
-- Dynamic plugins built with another version of mimium or of the Rust compiler are now rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the required version(#220).
+- Dynamic plugins now have an ABI number, and work with every version of mimium that has the same number, whichever version of the Rust compiler was used. Other plugins, including all plugins built for v4.1.5 or older, are rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the number(#220).
 - For plugin authors: runtime functions listed in `mimium_export_plugin!` now need `#[mimium_plugin_fn]`, which also accepts `String` arguments(#220).
 - For plugin authors: `mimium_export_plugin!` accepts `after_main`, a method that is called after `main` was executed(#220).
 - For plugin authors: macros of dynamic plugins can now return only literals, variables, calls, lambdas, tuples and records, and cannot inspect code that they receive. Types and code are serialized instead of sharing the interner of the host(#220).

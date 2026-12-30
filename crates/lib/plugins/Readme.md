@@ -378,7 +378,7 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 
 | Export | Purpose |
 |--------|---------|
-| `mimium_plugin_abi` | Returns the identifier of the plugin ABI |
+| `mimium_plugin_abi` | Returns the number of the plugin ABI |
 | `mimium_plugin_metadata` | Returns plugin name, version, and capability flags |
 | `mimium_plugin_create` | Constructs a plugin instance |
 | `mimium_plugin_destroy` | Drops and deallocates the plugin instance |
@@ -390,9 +390,11 @@ Plugins compiled as shared libraries (`.dylib` / `.so` / `.dll`) are loaded at r
 
 ### ABI Compatibility
 
-The host loads a plugin only if both have the same ABI identifier. It consists of the versions of `mimium-lang` and of the Rust compiler, because the interface is not frozen yet. `mimium-cli --print-plugin-abi` prints the identifier of the host.
+The host loads a plugin only if both have the same ABI number, which `mimium-cli --print-plugin-abi` prints. The versions of mimium and of the Rust compiler do not matter, so a plugin keeps working with new releases of mimium until the number changes.
 
-The identifier does not cover changes of `mimium-lang` within a version. During development, rebuild plugins together with the host.
+A plugin can be newer than the host. If the host does not know an export yet, such as a hook, it does not call it.
+
+The documentation of `PLUGIN_ABI` in `mimium_lang::plugin::loader` describes which changes of `mimium-lang` need a new number.
 
 Runtime functions listed in `mimium_export_plugin!` need `#[mimium_plugin_fn]`. They access the host only through the function table of `RuntimeHandle`.
 
