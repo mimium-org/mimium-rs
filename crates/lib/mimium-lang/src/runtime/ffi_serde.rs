@@ -360,6 +360,9 @@ pub fn deserialize_value(bytes: &[u8], handles: &CodeHandles) -> Result<Value, S
 }
 
 #[cfg(test)]
+mod reference_format;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{PType, RecordTypeField, Type};
@@ -492,50 +495,5 @@ mod tests {
         let bytes = bincode::serialize(&(SCHEMA_VERSION + 1, FfiValue::Unit)).unwrap();
         let err = deserialize_value(&bytes, &CodeHandles::default()).unwrap_err();
         assert!(err.contains("version"));
-    }
-
-    /// Compares the format, as derived from the type definitions, with the file of the
-    /// current ABI.
-    ///
-    /// To add a variant at the end of an enum, run the test with `MIMIUM_UPDATE_PLUGIN_ABI=1`
-    /// and check that the file only gained lines. Any other change needs a new ABI number.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn test_format_is_frozen() {
-        use serde_reflection::{Samples, Tracer, TracerConfig};
-
-        fn trace<T: DeserializeOwned>(tracer: &mut Tracer) -> serde_reflection::Format {
-            let (format, _) = tracer.trace_type::<T>(&Samples::new()).unwrap();
-            format
-        }
-        let mut tracer = Tracer::new(TracerConfig::default());
-        // Each enum has to be traced on its own, the inner ones first.
-        trace::<PType>(&mut tracer);
-        trace::<PortableType>(&mut tracer);
-        trace::<FfiExpr>(&mut tracer);
-        trace::<FfiValue>(&mut tracer);
-        let messages = serde_json::json!({
-            "type": trace::<(u32, FfiType)>(&mut tracer),
-            "macro arguments": trace::<(u32, Vec<(FfiValue, FfiType)>)>(&mut tracer),
-            "macro result": trace::<(u32, FfiValue)>(&mut tracer),
-        });
-        // This also checks that all variants were visited.
-        let types = tracer.registry().unwrap();
-        let format = serde_json::json!({ "messages": messages, "types": types });
-        let format = serde_json::to_string_pretty(&format).unwrap() + "\n";
-
-        let abi = crate::plugin::loader::PLUGIN_ABI.to_str().unwrap();
-        let path = format!("{}/tests/plugin_abi/{abi}.json", env!("CARGO_MANIFEST_DIR"));
-        if std::env::var_os("MIMIUM_UPDATE_PLUGIN_ABI").is_some() {
-            std::fs::write(&path, &format).unwrap();
-        }
-        let frozen = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{path}: {e}. See the documentation of this test"))
-            .replace("\r\n", "\n");
-        assert!(
-            format == frozen,
-            "The serialized format differs from {path}, which can break existing plugins. \
-             See the documentation of this test. The format is now:\n{format}"
-        );
     }
 }
