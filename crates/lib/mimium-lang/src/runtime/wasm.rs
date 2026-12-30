@@ -4,6 +4,8 @@
 // It uses Wasmtime as the WASM runtime and bridges RuntimePrimitives to host functions.
 
 pub mod engine;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_call;
 
 use crate::runtime::primitives::Word;
 use crate::runtime::vm::heap::{self, HeapStorage};
@@ -151,12 +153,61 @@ pub trait WasmSystemPluginAudioWorker: Send {
 /// A single plugin function callable from WASM trampolines.
 pub type WasmPluginFn = std::sync::Arc<dyn Fn(&[f64]) -> Option<f64> + Send + Sync>;
 
+/// A plugin function that reads its arguments from a [`RuntimeHandle`], in the same way
+/// as on the native VM. It can take strings and return several words.
+///
+/// [`RuntimeHandle`]: crate::runtime::ffi::RuntimeHandle
+pub type WasmPluginHandleFn =
+    std::sync::Arc<dyn Fn(&mut crate::runtime::ffi::RuntimeHandle) + Send + Sync>;
+
 /// A map of plugin function names to their implementations.
 ///
 /// Plugin authors create this map from their audio handle (e.g. via
 /// `GuiAudioHandle::into_wasm_plugin_fn_map`). Each entry maps a function
 /// name to a closure that handles the call.
-pub type WasmPluginFnMap = HashMap<String, WasmPluginFn>;
+#[derive(Clone, Default)]
+pub struct WasmPluginFnMap {
+    fns: HashMap<String, WasmPluginFn>,
+    handle_fns: HashMap<String, WasmPluginHandleFn>,
+}
+
+impl WasmPluginFnMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fns.is_empty() && self.handle_fns.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&WasmPluginFn> {
+        self.fns.get(name)
+    }
+
+    /// Set the implementation of `name`, replacing the previous one of either kind.
+    pub fn insert(&mut self, name: String, fun: WasmPluginFn) {
+        self.handle_fns.remove(&name);
+        self.fns.insert(name, fun);
+    }
+
+    /// Like [`insert`](Self::insert), for a function that uses a `RuntimeHandle`.
+    pub fn insert_handle_fn(&mut self, name: String, fun: WasmPluginHandleFn) {
+        self.fns.remove(&name);
+        self.handle_fns.insert(name, fun);
+    }
+
+    /// Add all functions of `other`, which replace those with the same name.
+    pub fn extend(&mut self, other: Self) {
+        other
+            .fns
+            .into_iter()
+            .for_each(|(name, fun)| self.insert(name, fun));
+        other
+            .handle_fns
+            .into_iter()
+            .for_each(|(name, fun)| self.insert_handle_fn(name, fun));
+    }
+}
 
 /// WASM runtime state
 pub struct WasmRuntime {
@@ -222,6 +273,9 @@ pub struct RuntimeState {
     /// The persistent pool lives BELOW alloc_offset (1024) and is never freed.
     persistent_pool_ptr: u32,
 
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_call_buffers: plugin_call::CallBuffers,
+
     /// Current time (for runtime_get_now)
     pub(crate) current_time: u64,
     /// Sample rate (for runtime_get_samplerate)
@@ -262,6 +316,8 @@ impl Default for RuntimeState {
             // Start the persistent closure-state pool at 3MB, well above the WASM
             // heap (alloc_ptr) region, to avoid overlap with dynamically allocated objects.
             persistent_pool_ptr: 3 * 1024 * 1024,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_call_buffers: Default::default(),
             current_time: 0,
             sample_rate: 44100.0,
         }
@@ -692,8 +748,7 @@ impl WasmRuntime {
             let ret_type = ret.to_type();
             let is_void = matches!(ret_type, Type::Primitive(crate::types::PType::Unit));
             let flat_ret_count = flat_return_word_count(&ret_type);
-            let uses_dest_ptr =
-                !is_void && flat_ret_count > 1 && plugin_uses_dest_ptr(name.as_str());
+            let uses_dest_ptr = !is_void && flat_ret_count > 1;
 
             let return_valtypes: Vec<ValType> = if uses_dest_ptr {
                 param_valtypes.push(ValType::I32); // dst_ptr
@@ -718,6 +773,20 @@ impl WasmRuntime {
                 param_valtypes.clone(),
                 return_valtypes.clone(),
             );
+
+            if let Some(handler) = plugin_fns
+                .as_ref()
+                .and_then(|map| map.handle_fns.get(name.as_str()).cloned())
+            {
+                plugin_call::register(
+                    linker,
+                    name.as_str(),
+                    func_type,
+                    uses_dest_ptr.then_some(flat_ret_count),
+                    handler,
+                )?;
+                continue;
+            }
 
             let return_vts = return_valtypes.clone();
 
@@ -1093,7 +1162,10 @@ impl WasmModule {
             return;
         };
         let src = old_mem.data(&old.store).get(old_base..).unwrap_or(&[]);
-        let dst = new_mem.data_mut(&mut self.store).get_mut(new_base..).unwrap_or(&mut []);
+        let dst = new_mem
+            .data_mut(&mut self.store)
+            .get_mut(new_base..)
+            .unwrap_or(&mut []);
         for p in patches {
             state_tree::patch::copy_clamped(dst, src, p, 8);
         }
@@ -1104,20 +1176,6 @@ impl WasmModule {
         let func = self.get_or_cache_function(name).ok()?;
         Some(DspCaller::from_func(&self.store, &func))
     }
-}
-
-/// Check whether the named external function uses the destination-pointer
-/// calling convention, where the host writes multi-word results directly
-/// into WASM linear memory instead of returning them normally.
-///
-/// This must stay in sync with `WasmGenerator::ext_function_uses_dest_ptr`
-/// in `wasmgen.rs`.
-#[cfg(not(target_arch = "wasm32"))]
-fn plugin_uses_dest_ptr(name: &str) -> bool {
-    name.starts_with("split_head")
-        || name.starts_with("split_tail")
-        || name.starts_with("__probe_intercept$arity")
-        || name.starts_with("__probe_value_intercept$arity")
 }
 
 /// Count how many flat f64 words a mimium type expands to when stored in
@@ -1563,7 +1621,10 @@ fn state_delay_host(
     // PushStateOffset/PopStateOffset update state_pos_global directly (no host call),
     // so we must read position from the WASM global rather than Rust-side StateStorage.pos.
     let pos_words = {
-        let pos_global = caller.data().state_pos_global_handle.expect("state_pos_global");
+        let pos_global = caller
+            .data()
+            .state_pos_global_handle
+            .expect("state_pos_global");
         (pos_global.get(&mut caller).i32().unwrap_or(0) / 8) as usize
     };
     let state = caller.data_mut();
@@ -1611,7 +1672,10 @@ fn state_delay_host(
 /// State layout at current pos: [value] (1 word)
 fn state_mem_host(mut caller: Caller<'_, RuntimeState>, input: f64) -> f64 {
     let pos_words = {
-        let pos_global = caller.data().state_pos_global_handle.expect("state_pos_global");
+        let pos_global = caller
+            .data()
+            .state_pos_global_handle
+            .expect("state_pos_global");
         (pos_global.get(&mut caller).i32().unwrap_or(0) / 8) as usize
     };
     let state = caller.data_mut();

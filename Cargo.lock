@@ -2383,6 +2383,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimium-plugin-fixture"
+version = "4.1.5"
+dependencies = [
+ "mimium-lang",
+ "mimium-plugin-macros",
+]
+
+[[package]]
 name = "mimium-plugin-macros"
 version = "4.1.5"
 dependencies = [

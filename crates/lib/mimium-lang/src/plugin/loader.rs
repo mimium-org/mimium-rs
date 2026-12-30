@@ -24,6 +24,9 @@
 //! - `mimium_plugin_free_buffer(ptr: *mut u8, len: usize)`
 //!   Releases a buffer that a macro function of the plugin returned.
 //!
+//! It can also export `mimium_plugin_after_main(instance: *mut PluginInstance)`, which
+//! is called after `main` was executed and before audio starts, on both backends.
+//!
 //! # Safety
 //!
 //! Loading plugins is inherently unsafe as it involves executing arbitrary code
@@ -34,6 +37,8 @@
 use std::ffi::{CStr, c_char, c_void};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(not(target_arch = "wasm32"))]
 use libloading::{Library, Symbol};
@@ -160,6 +165,9 @@ type PluginCreateFn = unsafe extern "C" fn() -> *mut PluginInstance;
 /// Type of the `mimium_plugin_destroy` export.
 type PluginDestroyFn = unsafe extern "C" fn(instance: *mut PluginInstance);
 
+/// Type of the `mimium_plugin_after_main` export.
+type PluginAfterMainFn = unsafe extern "C" fn(instance: *mut PluginInstance);
+
 /// Type of the `mimium_plugin_get_function` export.
 ///
 /// Returns a function pointer for the named plugin function, or null if not found.
@@ -204,19 +212,56 @@ type PluginGetTypeInfosFn = unsafe extern "C" fn(out_len: *mut usize) -> *const 
 // Loaded plugin handle
 // -------------------------------------------------------------------------
 
+/// A plugin instance together with the library that contains its code.
+///
+/// It is shared by everything that calls the plugin, so that both exist until the last
+/// caller is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct SharedInstance {
+    ptr: *mut PluginInstance,
+    /// Held during calls that can come from different threads.
+    lock: Mutex<()>,
+    destroy_fn: PluginDestroyFn,
+    /// Dropped after `Drop::drop`, which still calls the library.
+    _library: Library,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SharedInstance {
+    /// Call `f` with the instance, while no other thread is in this method.
+    ///
+    /// `f` must not call this method again.
+    fn with_lock<R>(&self, f: impl FnOnce(*mut PluginInstance) -> R) -> R {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        f(self.ptr)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SharedInstance {
+    fn drop(&mut self) {
+        // SAFETY: The instance was created by this library, and nothing else refers to it.
+        unsafe { (self.destroy_fn)(self.ptr) };
+    }
+}
+
+// SAFETY: Plugins have to support calls from different threads that do not overlap.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Send for SharedInstance {}
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Sync for SharedInstance {}
+
 /// A loaded plugin with its library and exported functions.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LoadedPlugin {
-    /// The dynamic library handle (kept alive for the lifetime of the plugin).
-    _library: Library,
-    /// Plugin metadata.
+    /// Plugin metadata, which points into the library.
     metadata: PluginMetadata,
-    /// Plugin instance pointer.
-    instance: *mut PluginInstance,
-    /// Destroy function pointer (called on drop).
-    destroy_fn: PluginDestroyFn,
+    /// The instance and the library.
+    instance: Arc<SharedInstance>,
     /// Releases buffers returned by macro functions.
     free_buffer_fn: PluginFreeBufferFn,
+    /// Hook called after `main` was executed (optional).
+    after_main_fn: Option<PluginAfterMainFn>,
     /// Function lookup function pointer (optional).
     get_function_fn: Option<PluginGetFunctionFn>,
     /// Macro function lookup function pointer (optional).
@@ -327,17 +372,7 @@ impl LoadedPlugin {
     ///
     /// The returned pointer is valid for the lifetime of this LoadedPlugin.
     pub unsafe fn instance_ptr(&self) -> *mut PluginInstance {
-        self.instance
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for LoadedPlugin {
-    fn drop(&mut self) {
-        // SAFETY: instance is valid and was created by this plugin's create function.
-        unsafe {
-            (self.destroy_fn)(self.instance);
-        }
+        self.instance.ptr
     }
 }
 
@@ -353,8 +388,7 @@ impl Drop for LoadedPlugin {
 pub struct DynPluginMacroInfo {
     name: crate::interner::Symbol,
     ty: crate::interner::TypeNodeId,
-    /// Plugin instance pointer
-    instance: *mut PluginInstance,
+    instance: Arc<SharedInstance>,
     /// Macro function pointer
     macro_fn: PluginMacroFn,
     /// Releases the result buffer of the macro function
@@ -367,14 +401,12 @@ impl DynPluginMacroInfo {
     ///
     /// # Safety
     ///
-    /// - `instance` must be a valid pointer to the plugin instance
-    /// - `macro_fn` must be a valid function pointer for the macro
+    /// - `macro_fn` must be a macro of the plugin of `instance`
     /// - `free_buffer_fn` must release the buffers returned by `macro_fn`
-    /// - All of them must remain valid for the lifetime of this struct
-    pub unsafe fn new(
+    unsafe fn new(
         name: crate::interner::Symbol,
         ty: crate::interner::TypeNodeId,
-        instance: *mut PluginInstance,
+        instance: Arc<SharedInstance>,
         macro_fn: PluginMacroFn,
         free_buffer_fn: PluginFreeBufferFn,
     ) -> Self {
@@ -402,7 +434,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let instance = self.instance;
+        let instance = self.instance.clone();
         let macro_fn = self.macro_fn;
         let free_buffer_fn = self.free_buffer_fn;
 
@@ -426,7 +458,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
                 let mut out_len: usize = 0;
 
                 // Call FFI function
-                let result_code = unsafe {
+                let result_code = instance.with_lock(|instance| unsafe {
                     macro_fn(
                         instance as *mut c_void,
                         args_bytes.as_ptr(),
@@ -434,7 +466,7 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
                         &mut out_ptr,
                         &mut out_len,
                     )
-                };
+                });
 
                 if result_code != 0 {
                     crate::log::error!(
@@ -474,9 +506,8 @@ impl crate::plugin::MacroFunction for DynPluginMacroInfo {
 
 // SAFETY: DynPluginMacroInfo doesn't implement Send/Sync by default due to raw pointers,
 // but in our use case:
-// - The plugin instance is guaranteed to be valid for the macro's lifetime
 // - Macro functions are only called from the compiler thread, never concurrently
-// - The LoadedPlugin that owns the instance is kept alive by PluginLoader
+// - The instance is shared, so it is valid for the macro's lifetime
 #[cfg(not(target_arch = "wasm32"))]
 unsafe impl Send for DynPluginMacroInfo {}
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,7 +523,7 @@ unsafe impl Sync for DynPluginMacroInfo {}
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DynPluginFunctionInfo {
     name: crate::interner::Symbol,
-    instance: *mut PluginInstance,
+    instance: Arc<SharedInstance>,
     function_fn: PluginFunctionFn,
 }
 
@@ -502,12 +533,10 @@ impl DynPluginFunctionInfo {
     ///
     /// # Safety
     ///
-    /// - `instance` must be a valid pointer to the plugin instance
-    /// - `function_fn` must be a valid function pointer
-    /// - Both must remain valid for the lifetime of this struct
-    pub unsafe fn new(
+    /// `function_fn` must be a function of the plugin of `instance`.
+    unsafe fn new(
         name: crate::interner::Symbol,
-        instance: *mut PluginInstance,
+        instance: Arc<SharedInstance>,
         function_fn: PluginFunctionFn,
     ) -> Self {
         Self {
@@ -528,7 +557,7 @@ impl crate::plugin::MachineFunction for DynPluginFunctionInfo {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let instance = self.instance;
+        let instance = self.instance.clone();
         let function_fn = self.function_fn;
 
         Rc::new(RefCell::new(
@@ -536,7 +565,7 @@ impl crate::plugin::MachineFunction for DynPluginFunctionInfo {
                 // SAFETY: `machine` outlives the handle, which is only used in this call.
                 let ret = unsafe {
                     let mut handle = runtime_handle_from_machine(machine);
-                    function_fn(instance, &mut handle)
+                    instance.with_lock(|instance| function_fn(instance, &mut handle))
                 };
                 ret as crate::runtime::vm::ReturnCode
             },
@@ -612,6 +641,10 @@ impl PluginLoader {
                 .map_err(|_| PluginLoaderError::MissingSymbol("mimium_plugin_free_buffer"))?
         };
 
+        // Try to load the optional after_main symbol
+        let after_main_fn: Option<Symbol<PluginAfterMainFn>> =
+            unsafe { library.get(b"mimium_plugin_after_main\0").ok() };
+
         // Try to load the optional get_function symbol
         let get_function_fn: Option<Symbol<PluginGetFunctionFn>> =
             unsafe { library.get(b"mimium_plugin_get_function\0").ok() };
@@ -640,17 +673,22 @@ impl PluginLoader {
         // Copy the destroy function pointer before moving library
         let destroy_fn_ptr = *destroy_fn;
         let free_buffer_fn_ptr = *free_buffer_fn;
+        let after_main_fn_ptr = after_main_fn.as_ref().map(|f| **f);
         let get_function_fn_ptr = get_function_fn.as_ref().map(|f| **f);
         let get_macro_fn_ptr = get_macro_fn.as_ref().map(|f| **f);
         let get_type_infos_fn_ptr = get_type_infos_fn.as_ref().map(|f| **f);
 
         // Store the loaded plugin
         let plugin = LoadedPlugin {
-            _library: library,
             metadata,
-            instance,
-            destroy_fn: destroy_fn_ptr,
+            instance: Arc::new(SharedInstance {
+                ptr: instance,
+                lock: Mutex::new(()),
+                destroy_fn: destroy_fn_ptr,
+                _library: library,
+            }),
             free_buffer_fn: free_buffer_fn_ptr,
+            after_main_fn: after_main_fn_ptr,
             get_function_fn: get_function_fn_ptr,
             get_macro_fn: get_macro_fn_ptr,
             get_type_infos_fn: get_type_infos_fn_ptr,
@@ -833,7 +871,7 @@ impl PluginLoader {
                         DynPluginMacroInfo::new(
                             name_str.to_symbol(),
                             ty,
-                            plugin.instance,
+                            plugin.instance.clone(),
                             macro_fn,
                             plugin.free_buffer_fn,
                         )
@@ -858,51 +896,67 @@ impl PluginLoader {
     /// stage 1 (machine/runtime) and looking up the corresponding FFI
     /// function from `mimium_plugin_get_function`.
     pub fn get_runtime_functions(&self) -> Vec<Box<dyn crate::plugin::MachineFunction>> {
-        use crate::interner::ToSymbol;
+        self.runtime_functions()
+            .map(|(plugin, name, func)| {
+                crate::log::info!("Registered dynamic runtime function: {name}");
+                // SAFETY: The instance and the function belong to the same loaded plugin.
+                let wrapper =
+                    unsafe { DynPluginFunctionInfo::new(name, plugin.instance.clone(), func) };
+                Box::new(wrapper) as Box<dyn crate::plugin::MachineFunction>
+            })
+            .collect()
+    }
 
-        let mut result = Vec::new();
+    /// Get all runtime functions from loaded plugins as handlers for the WASM backend.
+    ///
+    /// Handlers can be called at the same time by the audio thread and by the thread that
+    /// prepares the next module for a hot swap, so they lock the plugin.
+    pub fn get_wasm_plugin_fns(&self) -> crate::runtime::wasm::WasmPluginFnMap {
+        let mut fns = crate::runtime::wasm::WasmPluginFnMap::new();
+        for (plugin, name, func) in self.runtime_functions() {
+            let instance = plugin.instance.clone();
+            fns.insert_handle_fn(
+                name.to_string(),
+                Arc::new(move |handle| {
+                    // SAFETY: The instance and the function belong to the same plugin.
+                    instance.with_lock(|instance| unsafe { func(instance, handle) });
+                }),
+            );
+        }
+        fns
+    }
 
+    /// Call the hook after `main` of all plugins that have one.
+    pub fn run_after_main(&self) {
         for plugin in &self.plugins {
-            if !plugin.metadata.capabilities.has_runtime_functions {
-                continue;
-            }
-
-            let get_function_fn = match plugin.get_function_fn {
-                Some(f) => f,
-                None => continue,
-            };
-
-            // Discover runtime functions from type info (stage 1)
-            let type_infos = match plugin.get_type_infos() {
-                Some(infos) => infos,
-                None => continue,
-            };
-
-            let runtime_infos: Vec<_> = type_infos
-                .into_iter()
-                .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(1)))
-                .collect();
-
-            for info in runtime_infos {
-                let name_str = info.name.as_str();
-                let name_cstr = match std::ffi::CString::new(name_str) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-
-                let func = unsafe { get_function_fn(name_cstr.as_ptr()) };
-                if let Some(func) = func {
-                    let wrapper = unsafe {
-                        DynPluginFunctionInfo::new(name_str.to_symbol(), plugin.instance, func)
-                    };
-
-                    crate::log::info!("Registered dynamic runtime function: {name_str}");
-                    result.push(Box::new(wrapper) as Box<dyn crate::plugin::MachineFunction>);
-                }
+            if let Some(hook) = plugin.after_main_fn {
+                // SAFETY: The instance and the hook belong to the same plugin.
+                plugin
+                    .instance
+                    .with_lock(|instance| unsafe { hook(instance) });
             }
         }
+    }
 
-        result
+    /// Runtime functions of all plugins, discovered from their type information.
+    fn runtime_functions(
+        &self,
+    ) -> impl Iterator<Item = (&LoadedPlugin, crate::interner::Symbol, PluginFunctionFn)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.metadata.capabilities.has_runtime_functions)
+            .flat_map(|plugin| {
+                plugin
+                    .get_type_infos()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(1)))
+                    .filter_map(move |info| {
+                        plugin
+                            .get_function(info.name.as_str())
+                            .map(|func| (plugin, info.name, func))
+                    })
+            })
     }
 }
 

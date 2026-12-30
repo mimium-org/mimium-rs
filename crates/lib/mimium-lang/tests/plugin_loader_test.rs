@@ -7,39 +7,106 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-/// Build the sampler plugin as a shared library, and return its path without extension.
+use mimium_lang::interner::ToSymbol;
+
+/// Build a plugin as a shared library, and return its path without extension.
 ///
 /// A plugin is built separately, because `cargo test` neither enables the
 /// feature that exports the plugin functions nor tells where the library is.
-fn sampler_plugin_path() -> PathBuf {
-    static PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-        let output = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--package=mimium-symphonia",
-                "--lib",
-                "--features=dynamic-plugin-abi",
-                "--message-format=json-render-diagnostics",
-            ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("Failed to run cargo");
-        assert!(output.status.success(), "Failed to build the plugin");
+fn build_plugin(package: &str, library: &str) -> PathBuf {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--package",
+            package,
+            "--lib",
+            "--features=dynamic-plugin-abi",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("Failed to run cargo");
+    assert!(output.status.success(), "Failed to build the plugin");
 
-        String::from_utf8(output.stdout)
-            .expect("cargo printed invalid UTF-8")
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|message| message["target"]["name"] == "mimium_symphonia")
-            .filter_map(|message| message["filenames"].as_array().cloned())
-            .flatten()
-            .filter_map(|file| file.as_str().map(PathBuf::from))
-            .find(|file| file.extension() == Some(DLL_EXTENSION.as_ref()))
-            .expect("cargo did not report the shared library")
-            .with_extension("")
-    });
+    String::from_utf8(output.stdout)
+        .expect("cargo printed invalid UTF-8")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["target"]["name"] == library)
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.extension() == Some(DLL_EXTENSION.as_ref()))
+        .expect("cargo did not report the shared library")
+        .with_extension("")
+}
+
+fn sampler_plugin_path() -> PathBuf {
+    static PATH: LazyLock<PathBuf> =
+        LazyLock::new(|| build_plugin("mimium-symphonia", "mimium_symphonia"));
     PATH.clone()
+}
+
+/// A context with the plugin in `tests/plugin_fixture`.
+fn context_with_fixture() -> mimium_lang::ExecContext {
+    static PATH: LazyLock<PathBuf> =
+        LazyLock::new(|| build_plugin("mimium-plugin-fixture", "plugin_fixture"));
+    let mut ctx = mimium_lang::ExecContext::new(std::iter::empty(), None, Default::default());
+    ctx.load_dynamic_plugin(&*PATH)
+        .expect("Failed to load plugin");
+    ctx
+}
+
+/// Uses a string argument, a result of two words, and the hook after `main`.
+/// The label has a multi-byte character.
+const FIXTURE_SRC: &str = r#"
+fixture_set_label("ラベル1")
+fn dsp(){
+    let r = fixture_sum_and_difference(5.0, 3.0)
+    let other = fixture_sum_and_difference(1.0, 1.0)
+    let hook = fixture_had_label_after_main("ラベル1") - fixture_had_label_after_main("other")
+    r.sum * 100.0 + r.difference * 10.0 + hook + other.difference
+}
+"#;
+const FIXTURE_RESULT: f64 = 821.0;
+
+#[test]
+fn test_plugin_functions_and_after_main_on_vm() {
+    use mimium_lang::runtime::vm::Machine;
+
+    let mut ctx = context_with_fixture();
+    ctx.prepare_machine(FIXTURE_SRC)
+        .unwrap_or_else(|e| panic!("Failed to compile: {}", e[0]));
+    ctx.run_main();
+
+    let vm = ctx.get_vm_mut().unwrap();
+    vm.execute_entry("dsp");
+    assert_eq!(Machine::get_as::<f64>(vm.get_top_n(1)[0]), FIXTURE_RESULT);
+}
+
+#[test]
+fn test_plugin_functions_and_after_main_on_wasm() {
+    use mimium_lang::runtime::wasm::engine::{WasmDspRuntime, WasmEngine};
+
+    let mut ctx = context_with_fixture();
+    ctx.prepare_compiler();
+    let output = ctx
+        .get_compiler()
+        .unwrap()
+        .emit_wasm(FIXTURE_SRC)
+        .unwrap_or_else(|e| panic!("Failed to compile: {}", e[0]));
+
+    let mut engine = WasmEngine::new(&output.ext_fns, ctx.freeze_wasm_plugin_fns()).unwrap();
+    engine.load_module(&output.bytes).unwrap();
+    let mut runtime = WasmDspRuntime::new(engine, None, None);
+    runtime.run_main().unwrap();
+    ctx.run_wasm_after_main(runtime.engine_mut());
+
+    // The handlers keep the plugin alive.
+    drop(ctx);
+    let result = runtime.engine_mut().execute_dsp(&[]).unwrap();
+    assert_eq!(f64::from_bits(result[0]), FIXTURE_RESULT);
 }
 
 #[test]
@@ -145,7 +212,6 @@ fn test_call_plugin_function() {
 /// Types of a plugin have to use the symbols of the host.
 #[test]
 fn test_plugin_types_use_host_symbols() {
-    use mimium_lang::interner::ToSymbol;
     use mimium_lang::plugin::loader::PluginLoader;
     use mimium_lang::types::Type;
 
@@ -178,7 +244,6 @@ fn test_plugin_types_use_host_symbols() {
 #[test]
 fn test_call_plugin_macro() {
     use mimium_lang::ast::Expr;
-    use mimium_lang::interner::ToSymbol;
     use mimium_lang::interpreter::Value;
     use mimium_lang::plugin::loader::PluginLoader;
     use mimium_lang::types::{PType, Type};

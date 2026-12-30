@@ -11,12 +11,17 @@
 - Operators and `self` in an incomplete record, such as `f({a = -1.0, ..})`, no longer panic the compiler.
 - Leaving out a parameter without a default value, or giving a field twice, in an incomplete record is now a compile error.
 - Macros of dynamic plugins that return a record, such as `Sampler_mono!`, no longer fail on the VM with an error that an existing field does not exist(#220).
+- MIDI input now works in `mimium-cli`. The dynamically loaded MIDI plugin never connected to a device, and its functions returned 0 on the WASM backend(#220).
+- The 16th MIDI channel is no longer ignored.
+- WASM: runtime functions of dynamic plugins are now called. They can take strings and return tuples and records(#220).
+- WASM: programs with more than 64 words of state no longer return wrong values when functions return tuples or records.
 - Importing a name or a module that does not exist, such as `use osc::nothing`, is now a compile error at the `use` statement, even if the name is never used.
 
 ### Changed behavior
 
 - Dynamic plugins built with another version of mimium or of the Rust compiler are now rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the required version(#220).
 - For plugin authors: runtime functions listed in `mimium_export_plugin!` now need `#[mimium_plugin_fn]`, which also accepts `String` arguments(#220).
+- For plugin authors: `mimium_export_plugin!` accepts `after_main`, a method that is called after `main` was executed(#220).
 - For plugin authors: macros of dynamic plugins can now return only literals, variables, calls, lambdas, tuples and records, and cannot inspect code that they receive. Types and code are serialized instead of sharing the interner of the host(#220).
 - Names imported by `use` are now visible only in the module that contains the statement, including the modules nested in it in the same file. Previously they were visible in the whole program, so that modules importing different functions with the same name conflicted. Code that relied on names imported by another module, such as `phasor` after only `use drive::*`, needs its own `use`. `pub use` still exports names, now also for `pub use foo::*`.
 - Paths such as `util::f` now refer to a submodule `util` of the current module before a top-level module with the same name.

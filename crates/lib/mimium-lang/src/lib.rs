@@ -104,18 +104,24 @@ impl ExecContext {
             .collect()
     }
 
-    /// Collect WASM plugin function handlers from all system plugins.
+    /// Collect WASM plugin function handlers from all dynamic and system plugins.
     ///
-    /// Each plugin's `freeze_for_wasm()` returns an optional map of function
-    /// names to closures.  This method merges all maps into one.  Should be
-    /// called after compilation but before WASM module instantiation.
+    /// Each system plugin's `freeze_for_wasm()` returns an optional map of function
+    /// names to closures.  This method merges all maps into one, in which system
+    /// plugins take precedence.  Should be called after compilation but before WASM
+    /// module instantiation.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn freeze_wasm_plugin_fns(&mut self) -> Option<runtime::wasm::WasmPluginFnMap> {
+        let dynamic_fns = self
+            .plugin_loader
+            .as_ref()
+            .map(|loader| loader.get_wasm_plugin_fns())
+            .unwrap_or_default();
         let merged: runtime::wasm::WasmPluginFnMap = self
             .sys_plugins
             .iter_mut()
             .filter_map(|p| p.freeze_for_wasm())
-            .fold(runtime::wasm::WasmPluginFnMap::new(), |mut acc, map| {
+            .fold(dynamic_fns, |mut acc, map| {
                 acc.extend(map);
                 acc
             });
@@ -153,7 +159,8 @@ impl ExecContext {
         });
     }
 
-    /// Call `after_main_wasm()` on all system plugins.
+    /// Call `after_main_wasm()` on all system plugins, and the hook after `main` of all
+    /// dynamic plugins.
     ///
     /// Should be called after WASM `main()` execution, mirroring the
     /// native VM path in [`run_main`].
@@ -162,6 +169,15 @@ impl ExecContext {
         self.sys_plugins.iter().for_each(|plug| {
             let _ = plug.after_main_wasm(engine);
         });
+        self.run_dynamic_after_main();
+    }
+
+    /// Call the hook after `main` of all dynamic plugins, for both backends.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_dynamic_after_main(&self) {
+        if let Some(loader) = &self.plugin_loader {
+            loader.run_after_main();
+        }
     }
 
     //todo: make it to builder pattern
@@ -362,6 +378,8 @@ impl ExecContext {
                 let mut p = plug.borrow_inner_mut();
                 let _ = p.after_main(vm);
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.run_dynamic_after_main();
             res
         } else {
             0
