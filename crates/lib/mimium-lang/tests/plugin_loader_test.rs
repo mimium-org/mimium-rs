@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use mimium_lang::interner::ToSymbol;
+use mimium_lang::plugin::loader::PluginLoader;
 
 /// Build a plugin as a shared library, and return its path without extension.
 ///
@@ -48,12 +49,16 @@ fn sampler_plugin_path() -> PathBuf {
     PATH.clone()
 }
 
-/// A context with the plugin in `tests/plugin_fixture`.
-fn context_with_fixture() -> mimium_lang::ExecContext {
+/// The plugin in `tests/plugin_fixture`.
+fn fixture_path() -> PathBuf {
     static PATH: LazyLock<PathBuf> =
         LazyLock::new(|| build_plugin("mimium-plugin-fixture", "plugin_fixture"));
+    PATH.clone()
+}
+
+fn context_with_fixture() -> mimium_lang::ExecContext {
     let mut ctx = mimium_lang::ExecContext::new(std::iter::empty(), None, Default::default());
-    ctx.load_dynamic_plugin(&*PATH)
+    ctx.load_dynamic_plugin(fixture_path())
         .expect("Failed to load plugin");
     ctx
 }
@@ -274,4 +279,27 @@ fn test_call_plugin_macro() {
     let names: Vec<_> = fields.iter().map(|field| field.name).collect();
     assert_eq!(names, ["length".to_symbol(), "player".to_symbol()]);
     assert!(matches!(fields[1].expr.to_expr(), Expr::Lambda(..)));
+}
+
+#[test]
+fn test_selected_directory_is_loaded_completely() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("selected_plugins");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut loader = PluginLoader::new();
+    assert!(loader.load_all_from_dir(&dir, &[]).is_err());
+
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).with_extension(DLL_EXTENSION);
+    let fixture = fixture_path().with_extension(DLL_EXTENSION);
+    // One name contains the other, and a library without the prefix is no plugin.
+    std::fs::copy(&fixture, file("mimium_a")).unwrap();
+    std::fs::copy(&fixture, file("libmimium_a_b")).unwrap();
+    std::fs::write(file("other"), "").unwrap();
+    std::fs::write(file("mimium_skipped"), "").unwrap();
+    let skip = ["mimium_skipped"];
+    assert_eq!(loader.load_all_from_dir(&dir, &skip).unwrap(), 2);
+    assert_eq!(loader.loaded_plugins().len(), 2);
+
+    // A file that is not a library is not passed over.
+    assert!(PluginLoader::new().load_all_from_dir(&dir, &[]).is_err());
 }

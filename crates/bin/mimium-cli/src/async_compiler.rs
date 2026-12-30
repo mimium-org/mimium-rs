@@ -111,7 +111,7 @@ mod test {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: crate::AudioSetting::default(),
-                plugins: Vec::new(),
+                plugin_dirs: Vec::new(),
                 config: Config::default(),
             },
         };

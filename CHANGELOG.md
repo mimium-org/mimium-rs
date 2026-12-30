@@ -19,7 +19,7 @@
 
 ### New features
 
-- `mimium-cli --plugin <FILE>` loads a dynamic plugin from any place, in addition to those in the plugin directories. It fails if the plugin cannot be loaded.
+- `mimium-cli --plugin-dir <DIR>` loads all dynamic plugins in a directory, in addition to those that come with mimium. It fails if one of them cannot be loaded.
 
 ### Changed behavior
 

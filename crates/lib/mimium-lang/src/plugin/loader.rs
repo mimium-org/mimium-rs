@@ -750,16 +750,11 @@ impl PluginLoader {
                     continue;
                 }
 
-                // Check if plugin is already loaded by examining the file name
-                let already_loaded = self.plugins.iter().any(|p| {
-                    // Extract plugin name from path (e.g., libmimium_midi.dylib -> mimium-midi)
-                    let plugin_name = p.name().replace('-', "_");
-                    file_name.contains(&plugin_name)
-                        || file_name.contains(&format!(
-                            "mimium_{}",
-                            plugin_name.trim_start_matches("mimium_")
-                        ))
-                });
+                // Compare the whole name, so that `mimium_delay` does not hide `mimium_delay_line`.
+                let already_loaded = self
+                    .plugins
+                    .iter()
+                    .any(|p| plugin_file_name(&path) == Some(&library_name(&p.name())));
 
                 if already_loaded {
                     crate::log::debug!("Skipping already loaded plugin: {}", path.display());
@@ -780,6 +775,35 @@ impl PluginLoader {
         }
 
         Ok(loaded_count)
+    }
+
+    /// Load all plugins in a directory that the user selected.
+    ///
+    /// Files are chosen by the same naming convention as in the plugin directories. But a
+    /// missing directory and a plugin that cannot be loaded are errors here, and a plugin is
+    /// loaded even if another one has the same name. `skip` has library names without the
+    /// prefix `lib` and the extension.
+    pub fn load_all_from_dir<P: AsRef<Path>>(
+        &mut self,
+        dir: P,
+        skip: &[&str],
+    ) -> Result<usize, PluginLoaderError> {
+        let dir = dir.as_ref();
+        let mut paths = std::fs::read_dir(dir)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|e| e.path()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| PluginLoaderError::DirectoryReadFailed(dir.to_path_buf(), e))?;
+        paths.retain(|path| {
+            is_library_file(path)
+                && plugin_file_name(path).is_some_and(|name| !skip.contains(&name))
+        });
+        // The order in a directory differs between systems.
+        paths.sort();
+        paths.iter().try_for_each(|path| self.load_plugin(path))?;
+        Ok(paths.len())
     }
 
     /// Load all plugins from the standard plugin directory.
@@ -1103,11 +1127,22 @@ fn is_library_file(path: &Path) -> bool {
 /// Returns true if the file name starts with "mimium_" or "libmimium_".
 #[cfg(not(target_arch = "wasm32"))]
 fn is_mimium_plugin(path: &Path) -> bool {
-    if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-        name.starts_with("mimium_") || name.starts_with("libmimium_")
-    } else {
-        false
-    }
+    plugin_file_name(path).is_some()
+}
+
+/// Name of a plugin library without the prefix `lib` and the extension, such as `mimium_midi`.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_file_name(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let name = stem.strip_prefix("lib").unwrap_or(stem);
+    name.starts_with("mimium_").then_some(name)
+}
+
+/// Library name of a plugin with the given name: `mimium_midi` for `mimium-midi` and `midi`.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_name(plugin_name: &str) -> String {
+    let name = plugin_name.replace('-', "_");
+    format!("mimium_{}", name.strip_prefix("mimium_").unwrap_or(&name))
 }
 
 // -------------------------------------------------------------------------
@@ -1153,6 +1188,18 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(lib_path, Path::new("/test/plugin.dylib"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_plugin_file_name() {
+        let is_file_of = |file: &str, plugin: &str| {
+            plugin_file_name(Path::new(file)) == Some(&library_name(plugin))
+        };
+        assert!(is_file_of("/p/libmimium_midi.so", "mimium-midi"));
+        assert!(is_file_of("mimium_midi.dll", "midi"));
+        assert!(!is_file_of("libmimium_midi_clock.so", "mimium-midi"));
+        assert_eq!(plugin_file_name(Path::new("libother.so")), None);
     }
 
     #[test]

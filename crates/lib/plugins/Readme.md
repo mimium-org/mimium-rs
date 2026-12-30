@@ -416,7 +416,7 @@ Shared library files must follow the naming convention:
 - Linux: `libmimium_<name>.so`
 - Windows: `mimium_<name>.dll`
 
-`mimium-cli --plugin <FILE>` loads a plugin from any other place, with any file name and the extension for the system. The option can be given several times. Such a plugin takes precedence over one with the same name in the directories above, and it is an error if it cannot be loaded.
+`mimium-cli --plugin-dir <DIR>` loads all plugins in another directory as well, before those above. The same naming convention applies. The option can be given several times. These plugins take precedence over plugins with the same name in the directories above. It is an error if the directory does not exist, or if one of its plugins cannot be loaded.
 
 ---
 

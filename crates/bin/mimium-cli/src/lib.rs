@@ -85,10 +85,10 @@ pub struct Args {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Load this dynamic plugin, in addition to those in the plugin directories.
+    /// Load all dynamic plugins in this directory, in addition to those that come with mimium.
     /// Can be given several times.
-    #[arg(long = "plugin", value_name = "FILE")]
-    pub plugins: Vec<PathBuf>,
+    #[arg(long = "plugin-dir", value_name = "DIR")]
+    pub plugin_dirs: Vec<PathBuf>,
 
     /// Change the behavior of `self` in the code. It this is set to true, `| | {self+1}` will return 0 at t=0, which normally returns 1.
     #[arg(long, default_value_t = false)]
@@ -272,8 +272,8 @@ pub struct RunOptions {
     /// Use the WASM backend instead of the native VM.
     use_wasm: bool,
     audio_setting: AudioSetting,
-    /// Dynamic plugins to load besides those in the plugin directories.
-    plugins: Vec<PathBuf>,
+    /// Directories with dynamic plugins to load besides those that come with mimium.
+    plugin_dirs: Vec<PathBuf>,
     config: Config,
 }
 
@@ -292,7 +292,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -303,7 +303,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -314,7 +314,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -325,7 +325,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -336,7 +336,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -350,7 +350,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -384,7 +384,7 @@ impl RunOptions {
                 with_gui,
                 use_wasm: true,
                 audio_setting: audio_setting.clone(),
-                plugins: args.plugins.clone(),
+                plugin_dirs: args.plugin_dirs.clone(),
                 config,
             };
         }
@@ -419,7 +419,7 @@ impl RunOptions {
             with_gui,
             use_wasm: false,
             audio_setting: audio_setting.clone(),
-            plugins: args.plugins.clone(),
+            plugin_dirs: args.plugin_dirs.clone(),
             config,
         }
     }
@@ -440,15 +440,15 @@ impl RunOptions {
 }
 
 /// Construct an [`ExecContext`] with the default set of plugins and the dynamic plugins in
-/// `plugin_paths`.
+/// `plugin_dirs`.
 ///
-/// Unlike a plugin in a plugin directory, each of `plugin_paths` has to load. They take
-/// precedence over plugins with the same name in these directories.
+/// All plugins in `plugin_dirs` have to load. They take precedence over plugins with the same
+/// name in the standard directories, where a plugin that cannot be loaded is only a warning.
 pub fn get_default_context(
     path: Option<PathBuf>,
     with_gui: bool,
     use_wasm_backend: bool,
-    plugin_paths: &[PathBuf],
+    plugin_dirs: &[PathBuf],
     config: Config,
 ) -> Result<ExecContext, SimpleError> {
     let plugins: Vec<Box<dyn Plugin>> = vec![];
@@ -458,12 +458,26 @@ pub fn get_default_context(
     #[cfg(not(target_arch = "wasm32"))]
     {
         ctx.init_plugin_loader();
-        plugin_paths.iter().try_for_each(|path| {
-            ctx.load_dynamic_plugin(path).map_err(|e| SimpleError {
-                message: format!("Failed to load the plugin {}: {e}", path.display()),
-                span: Location::default(),
-            })
-        })?;
+        if let Some(loader) = ctx.get_plugin_loader_mut() {
+            // mimium provides these itself, as system plugins.
+            let skip: &[&str] = if use_wasm_backend {
+                &["mimium_guitools", "mimium_symphonia"]
+            } else {
+                &["mimium_guitools"]
+            };
+            plugin_dirs.iter().try_for_each(|dir| {
+                let count = loader
+                    .load_all_from_dir(dir, skip)
+                    .map_err(|e| SimpleError {
+                        message: format!("Failed to load the plugins in {}: {e}", dir.display()),
+                        span: Location::default(),
+                    })?;
+                if count == 0 {
+                    log::warn!("No plugins found in {}", dir.display());
+                }
+                Ok(())
+            })?;
+        }
 
         let mut loaded_count = 0;
 
@@ -793,7 +807,7 @@ impl FileRunner {
                 with_gui: true,
                 use_wasm: self.use_wasm,
                 audio_setting: AudioSetting::default(),
-                plugins: Vec::new(),
+                plugin_dirs: Vec::new(),
                 config: Config::default(),
             },
         });
@@ -963,7 +977,7 @@ pub fn run_file(
         Some(PathBuf::from(fullpath)),
         options.with_gui,
         options.use_wasm || matches!(options.mode, RunMode::EmitWasm { .. }),
-        &options.plugins,
+        &options.plugin_dirs,
         options.config,
     )
     .map_err(|e| vec![Box::new(e) as Box<dyn ReportableError>])?;
@@ -1395,20 +1409,23 @@ fn dsp(){
         assert!(result.is_ok(), "emit_mir failed: {result:?}");
     }
     #[test]
-    fn missing_plugin_is_an_error() {
+    fn missing_plugin_directory_is_an_error() {
         let args = Args::parse_from([
             "mimium-cli",
-            "--plugin",
-            "a.so",
-            "--plugin",
-            "b.so",
+            "--plugin-dir",
+            "no/a",
+            "--plugin-dir",
+            "no/b",
             "x.mmm",
         ]);
-        assert_eq!(args.plugins, [PathBuf::from("a.so"), PathBuf::from("b.so")]);
-        let result = get_default_context(None, false, false, &args.plugins, Config::default());
+        assert_eq!(
+            args.plugin_dirs,
+            [PathBuf::from("no/a"), PathBuf::from("no/b")]
+        );
+        let result = get_default_context(None, false, false, &args.plugin_dirs, Config::default());
         let message = result.err().unwrap().get_message();
         assert!(
-            message.contains("Failed to load the plugin a.so"),
+            message.contains("Failed to load the plugins in no/a"),
             "{message}"
         );
     }
