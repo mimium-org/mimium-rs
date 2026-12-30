@@ -228,7 +228,7 @@ impl ExecContext {
     ) -> Result<(), plugin::loader::PluginLoaderError> {
         self.init_plugin_loader();
         if let Some(loader) = &mut self.plugin_loader {
-            loader.load_builtin_plugins()?;
+            loader.load_builtin_plugins(plugin::loader::skipped_by_default(false))?;
         }
         Ok(())
     }

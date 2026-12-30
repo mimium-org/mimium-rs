@@ -17,6 +17,10 @@
 - WASM: programs with more than 64 words of state no longer return wrong values when functions return tuples or records.
 - Importing a name or a module that does not exist, such as `use osc::nothing`, is now a compile error at the `use` statement, even if the name is never used.
 
+### New features
+
+- `mimium-cli --plugin-dir <DIR>` loads all dynamic plugins in a directory, in addition to those that come with mimium. It fails if one of them cannot be loaded. A plugin that cannot be initialized on this computer is left out with a warning.
+
 ### Changed behavior
 
 - Dynamic plugins now have an ABI number, and work with every version of mimium that has the same number, whichever version of the Rust compiler was used. Other plugins, including all plugins built for v4.1.5 or older, are rejected instead of causing undefined behavior. `mimium-cli --print-plugin-abi` prints the number(#220).

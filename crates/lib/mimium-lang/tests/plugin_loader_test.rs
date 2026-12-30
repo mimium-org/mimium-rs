@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use mimium_lang::interner::ToSymbol;
+use mimium_lang::plugin::loader::{PluginLoader, skipped_by_default};
 
 /// Build a plugin as a shared library, and return its path without extension.
 ///
@@ -65,12 +66,16 @@ fn sampler_plugin_path() -> PathBuf {
     PATH.clone()
 }
 
-/// A context with the plugin in `tests/plugin_fixture`.
-fn context_with_fixture() -> mimium_lang::ExecContext {
+/// The plugin in `tests/plugin_fixture`.
+fn fixture_path() -> PathBuf {
     static PATH: LazyLock<PathBuf> =
         LazyLock::new(|| build_plugin("mimium-plugin-fixture", "plugin_fixture"));
+    PATH.clone()
+}
+
+fn context_with_fixture() -> mimium_lang::ExecContext {
     let mut ctx = mimium_lang::ExecContext::new(std::iter::empty(), None, Default::default());
-    ctx.load_dynamic_plugin(&*PATH)
+    ctx.load_dynamic_plugin(fixture_path())
         .expect("Failed to load plugin");
     ctx
 }
@@ -291,4 +296,85 @@ fn test_call_plugin_macro() {
     let names: Vec<_> = fields.iter().map(|field| field.name).collect();
     assert_eq!(names, ["length".to_symbol(), "player".to_symbol()]);
     assert!(matches!(fields[1].expr.to_expr(), Expr::Lambda(..)));
+}
+
+#[test]
+fn test_selected_directory_is_loaded_completely() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("selected_plugins");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut loader = PluginLoader::new();
+    assert!(loader.load_all_from_dir(&dir, &[]).is_err());
+
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).with_extension(DLL_EXTENSION);
+    let fixture = fixture_path().with_extension(DLL_EXTENSION);
+    // One name contains the other, and a library without the prefix is no plugin.
+    std::fs::copy(&fixture, file("mimium_a")).unwrap();
+    std::fs::copy(&fixture, file("libmimium_a_b")).unwrap();
+    std::fs::write(file("other"), "").unwrap();
+    std::fs::write(file("mimium_guitools"), "").unwrap();
+    let skip = skipped_by_default(false);
+    assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 2);
+    assert_eq!(loader.loaded_plugins().len(), 2);
+
+    // A file that is not a library is not passed over, and the error names it.
+    let error = PluginLoader::new()
+        .load_all_from_dir(&dir, &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("mimium_guitools"), "{error}");
+
+    // Both plugins define the same functions, and only those of the first one are used.
+    let functions = [
+        "fixture_had_label_after_main",
+        "fixture_set_label",
+        "fixture_sum_and_difference",
+    ];
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let types = loader.get_type_infos();
+    let types = types.iter().map(|info| info.name.to_string()).collect();
+    assert_eq!(sorted(types), functions);
+    let on_vm = loader.get_runtime_functions();
+    let on_vm = on_vm.iter().map(|f| f.get_name().to_string()).collect();
+    assert_eq!(sorted(on_vm), functions);
+
+    // Files with the names of loaded plugins are not loaded again, but count as available.
+    assert_eq!(loader.load_all_from_dir(&dir, skip).unwrap(), 0);
+    assert_eq!(loader.load_plugins_from_dir(&dir, skip).unwrap(), 2);
+    assert_eq!(loader.loaded_plugins().len(), 2);
+}
+
+/// A missing device must not stop programs that do not need it.
+#[test]
+fn test_plugin_that_cannot_be_initialized_is_left_out() {
+    // The variable must not affect the other tests, so this test runs itself in a new process.
+    const FAILS: &str = "MIMIUM_FIXTURE_FAILS";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("failing_plugins");
+    if std::env::var_os(FAILS).is_some() {
+        let mut loader = PluginLoader::new();
+        assert_eq!(loader.load_all_from_dir(&dir, &[]).unwrap(), 0);
+        assert!(loader.get_type_infos().is_empty());
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        fixture_path().with_extension(DLL_EXTENSION),
+        dir.join("mimium_a").with_extension(DLL_EXTENSION),
+    )
+    .unwrap();
+    assert_eq!(PluginLoader::new().load_all_from_dir(&dir, &[]).unwrap(), 1);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_plugin_that_cannot_be_initialized_is_left_out",
+        ])
+        .env(FAILS, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
 }

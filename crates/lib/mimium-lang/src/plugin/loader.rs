@@ -282,6 +282,8 @@ unsafe impl Sync for SharedInstance {}
 /// A loaded plugin with its library and exported functions.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LoadedPlugin {
+    /// Name of the library file, as returned by [`plugin_file_name`].
+    file_name: Option<String>,
     /// Plugin metadata, which points into the library.
     metadata: PluginMetadata,
     /// The instance and the library.
@@ -708,6 +710,7 @@ impl PluginLoader {
 
         // Store the loaded plugin
         let plugin = LoadedPlugin {
+            file_name: plugin_file_name(&lib_path).map(str::to_string),
             metadata,
             instance: Arc::new(SharedInstance {
                 ptr: instance,
@@ -723,25 +726,36 @@ impl PluginLoader {
         };
 
         crate::log::info!("Loaded plugin: {} v{}", plugin.name(), plugin.version());
+        let names: Vec<_> = self
+            .exported_functions()
+            .map(|(_, info)| info.name)
+            .collect();
+        plugin
+            .get_type_infos()
+            .unwrap_or_default()
+            .iter()
+            .filter(|info| names.contains(&info.name))
+            .for_each(|info| {
+                crate::log::warn!(
+                    "Ignoring {} of plugin {}, because another plugin defines it already",
+                    info.name,
+                    plugin.name()
+                )
+            });
         self.plugins.push(plugin);
 
         Ok(())
     }
 
-    /// Load all plugins from a specific directory.
+    /// Load all plugins from a specific directory, except the libraries in `skip`.
+    ///
+    /// A plugin that cannot be loaded, or is loaded already, is passed over. The result is the
+    /// number of plugins from this directory that are available, including those that were loaded
+    /// before. See [`skipped_by_default`] for `skip`.
     pub fn load_plugins_from_dir<P: AsRef<Path>>(
         &mut self,
         dir: P,
-    ) -> Result<usize, PluginLoaderError> {
-        self.load_plugins_from_dir_with_skip_substrings(dir, &[])
-    }
-
-    /// Load all plugins from a specific directory, skipping files whose names
-    /// contain any of the provided substrings.
-    pub fn load_plugins_from_dir_with_skip_substrings<P: AsRef<Path>>(
-        &mut self,
-        dir: P,
-        skip_substrings: &[&str],
+        skip: &[&str],
     ) -> Result<usize, PluginLoaderError> {
         let plugin_dir = dir.as_ref();
 
@@ -759,38 +773,20 @@ impl PluginLoader {
             let path = entry.path();
 
             if is_library_file(&path) && is_mimium_plugin(&path) {
-                // Skip guitools plugin - it should only be loaded as a SystemPlugin
-                // to ensure proper mainloop integration
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if file_name.contains("guitools") {
-                    crate::log::debug!(
-                        "Skipping guitools plugin (should be loaded as SystemPlugin only): {}",
-                        path.display()
-                    );
+                if is_skipped(&path, skip) {
+                    crate::log::debug!("Skipping plugin by name: {}", path.display());
                     continue;
                 }
 
-                if skip_substrings
-                    .iter()
-                    .any(|needle| file_name.contains(needle))
-                {
-                    crate::log::debug!("Skipping plugin by filter: {}", path.display());
-                    continue;
-                }
-
-                // Check if plugin is already loaded by examining the file name
+                // Compare the whole name, so that `mimium_delay` does not hide `mimium_delay_line`.
                 let already_loaded = self.plugins.iter().any(|p| {
-                    // Extract plugin name from path (e.g., libmimium_midi.dylib -> mimium-midi)
-                    let plugin_name = p.name().replace('-', "_");
-                    file_name.contains(&plugin_name)
-                        || file_name.contains(&format!(
-                            "mimium_{}",
-                            plugin_name.trim_start_matches("mimium_")
-                        ))
+                    let name = plugin_file_name(&path);
+                    name == p.file_name.as_deref() || name == Some(&library_name(&p.name()))
                 });
 
                 if already_loaded {
                     crate::log::debug!("Skipping already loaded plugin: {}", path.display());
+                    loaded_count += 1;
                     continue;
                 }
 
@@ -810,21 +806,62 @@ impl PluginLoader {
         Ok(loaded_count)
     }
 
-    /// Load all plugins from the standard plugin directory.
-    pub fn load_builtin_plugins(&mut self) -> Result<(), PluginLoaderError> {
-        let plugin_dir = get_plugin_directory()?;
-        self.load_plugins_from_dir(plugin_dir)?;
-        Ok(())
+    /// Load all plugins in a directory that the user selected.
+    ///
+    /// Files are chosen by the same naming convention as in the plugin directories. But a
+    /// missing directory and a plugin that cannot be loaded are errors here. Libraries in `skip`,
+    /// those with the same file name as a loaded plugin, and plugins that cannot be initialized on
+    /// this computer are left out with a warning.
+    pub fn load_all_from_dir<P: AsRef<Path>>(
+        &mut self,
+        dir: P,
+        skip: &[&str],
+    ) -> Result<usize, PluginLoaderError> {
+        let dir = dir.as_ref();
+        let mut paths = std::fs::read_dir(dir)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|e| e.path()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| PluginLoaderError::DirectoryReadFailed(dir.to_path_buf(), e))?;
+        paths.retain(|path| is_library_file(path) && is_mimium_plugin(path));
+        // The order in a directory differs between systems.
+        paths.sort();
+        paths.iter().try_fold(0, |count, path| {
+            let name = plugin_file_name(path);
+            if is_skipped(path, skip) {
+                crate::log::warn!("Ignoring {}: mimium provides it itself", path.display());
+                Ok(count)
+            } else if self.plugins.iter().any(|p| p.file_name.as_deref() == name) {
+                crate::log::warn!(
+                    "Ignoring {}: a plugin with the same file name is loaded already",
+                    path.display()
+                );
+                Ok(count)
+            } else {
+                match self.load_plugin(path) {
+                    Ok(()) => Ok(count + 1),
+                    // The file is fine, but the computer lacks something, such as a MIDI system.
+                    // Programs that do not use the plugin still work.
+                    Err(PluginLoaderError::CreateFailed) => {
+                        crate::log::warn!(
+                            "{} could not be initialized, so its functions are not available",
+                            path.display()
+                        );
+                        Ok(count)
+                    }
+                    Err(e @ PluginLoaderError::LoadFailed(..)) => Err(e),
+                    Err(e) => Err(PluginLoaderError::InFile(path.clone(), Box::new(e))),
+                }
+            }
+        })
     }
 
-    /// Load all plugins from the standard plugin directory, skipping files whose
-    /// names contain any of the provided substrings.
-    pub fn load_builtin_plugins_with_skip_substrings(
-        &mut self,
-        skip_substrings: &[&str],
-    ) -> Result<(), PluginLoaderError> {
+    /// Load all plugins from the standard plugin directory, except the libraries in `skip`.
+    pub fn load_builtin_plugins(&mut self, skip: &[&str]) -> Result<(), PluginLoaderError> {
         let plugin_dir = get_plugin_directory()?;
-        self.load_plugins_from_dir_with_skip_substrings(plugin_dir, skip_substrings)?;
+        self.load_plugins_from_dir(plugin_dir, skip)?;
         Ok(())
     }
 
@@ -835,11 +872,29 @@ impl PluginLoader {
 
     /// Get type information from all loaded plugins.
     pub fn get_type_infos(&self) -> Vec<crate::plugin::ExtFunTypeInfo> {
+        self.exported_functions().map(|(_, info)| info).collect()
+    }
+
+    /// Functions and macros of all plugins.
+    ///
+    /// If several plugins define a name, only the one that was loaded first counts. Types,
+    /// macros, and the functions on both backends have to agree on this.
+    fn exported_functions(
+        &self,
+    ) -> impl Iterator<Item = (&LoadedPlugin, crate::plugin::ExtFunTypeInfo)> {
+        let mut owners = std::collections::HashMap::new();
         self.plugins
             .iter()
-            .filter_map(|plugin| plugin.get_type_infos())
-            .flatten()
-            .collect()
+            .enumerate()
+            .flat_map(|(index, plugin)| {
+                plugin
+                    .get_type_infos()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |info| (index, plugin, info))
+            })
+            .filter(move |(index, _, info)| *owners.entry(info.name).or_insert(*index) == *index)
+            .map(|(_, plugin, info)| (plugin, info))
     }
 
     /// Get all macro functions from loaded plugins with their type information.
@@ -854,68 +909,28 @@ impl PluginLoader {
         crate::interner::TypeNodeId,
         Box<dyn crate::plugin::MacroFunction>,
     )> {
-        use crate::interner::ToSymbol;
-
-        let mut result = Vec::new();
-
-        for plugin in &self.plugins {
-            if !plugin.metadata.capabilities.has_macros {
-                continue;
-            }
-
-            let get_macro_fn = match plugin.get_macro_fn {
-                Some(f) => f,
-                None => continue,
-            };
-
-            // Discover macros from type info (stage 0 = macro/compile-time)
-            let type_infos = match plugin.get_type_infos() {
-                Some(infos) => infos,
-                None => {
-                    crate::log::debug!(
-                        "Plugin {} has no type info, skipping macro discovery",
-                        plugin.name()
-                    );
-                    continue;
-                }
-            };
-
-            let macro_infos: Vec<_> = type_infos
-                .into_iter()
-                .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(0)))
-                .collect();
-
-            for info in macro_infos {
-                let name_str = info.name.as_str();
-                let name_cstr = match std::ffi::CString::new(name_str) {
-                    Ok(s) => s,
-                    Err(_) => continue,
+        self.exported_functions()
+            .filter(|(plugin, info)| {
+                plugin.metadata.capabilities.has_macros
+                    && matches!(info.stage, crate::plugin::EvalStage::Stage(0))
+            })
+            .filter_map(|(plugin, info)| {
+                let macro_fn = plugin.get_macro(info.name.as_str())?;
+                // SAFETY: The instance and the macro belong to the same loaded plugin.
+                let wrapper = unsafe {
+                    DynPluginMacroInfo::new(
+                        info.name,
+                        info.ty,
+                        plugin.instance.clone(),
+                        macro_fn,
+                        plugin.free_buffer_fn,
+                    )
                 };
-
-                let macro_fn = unsafe { get_macro_fn(name_cstr.as_ptr()) };
-                if let Some(macro_fn) = macro_fn {
-                    let ty = info.ty;
-                    let wrapper = unsafe {
-                        DynPluginMacroInfo::new(
-                            name_str.to_symbol(),
-                            ty,
-                            plugin.instance.clone(),
-                            macro_fn,
-                            plugin.free_buffer_fn,
-                        )
-                    };
-
-                    crate::log::info!("Registered dynamic macro: {name_str}");
-                    result.push((
-                        name_str.to_symbol(),
-                        ty,
-                        Box::new(wrapper) as Box<dyn crate::plugin::MacroFunction>,
-                    ));
-                }
-            }
-        }
-
-        result
+                crate::log::info!("Registered dynamic macro: {}", info.name);
+                let wrapper = Box::new(wrapper) as Box<dyn crate::plugin::MacroFunction>;
+                Some((info.name, info.ty, wrapper))
+            })
+            .collect()
     }
 
     /// Get all runtime functions from loaded plugins.
@@ -970,20 +985,15 @@ impl PluginLoader {
     fn runtime_functions(
         &self,
     ) -> impl Iterator<Item = (&LoadedPlugin, crate::interner::Symbol, PluginFunctionFn)> {
-        self.plugins
-            .iter()
-            .filter(|plugin| plugin.metadata.capabilities.has_runtime_functions)
-            .flat_map(|plugin| {
+        self.exported_functions()
+            .filter(|(plugin, info)| {
+                plugin.metadata.capabilities.has_runtime_functions
+                    && matches!(info.stage, crate::plugin::EvalStage::Stage(1))
+            })
+            .filter_map(|(plugin, info)| {
                 plugin
-                    .get_type_infos()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|info| matches!(info.stage, crate::plugin::EvalStage::Stage(1)))
-                    .filter_map(move |info| {
-                        plugin
-                            .get_function(info.name.as_str())
-                            .map(|func| (plugin, info.name, func))
-                    })
+                    .get_function(info.name.as_str())
+                    .map(|func| (plugin, info.name, func))
             })
     }
 }
@@ -1004,6 +1014,8 @@ impl Default for PluginLoader {
 pub enum PluginLoaderError {
     /// Failed to load the library file.
     LoadFailed(PathBuf, String),
+    /// Failure to load the plugin in this file.
+    InFile(PathBuf, Box<PluginLoaderError>),
     /// Required symbol not found in the library.
     MissingSymbol(&'static str),
     /// The plugin was built for another ABI. `None` if it does not state one.
@@ -1025,6 +1037,9 @@ impl std::fmt::Display for PluginLoaderError {
         match self {
             Self::LoadFailed(path, msg) => {
                 write!(f, "Failed to load plugin from {}: {}", path.display(), msg)
+            }
+            Self::InFile(path, error) => {
+                write!(f, "Failed to load plugin from {}: {error}", path.display())
             }
             Self::MissingSymbol(name) => write!(f, "Missing required symbol: {}", name),
             Self::IncompatibleAbi(found) => write!(
@@ -1131,11 +1146,41 @@ fn is_library_file(path: &Path) -> bool {
 /// Returns true if the file name starts with "mimium_" or "libmimium_".
 #[cfg(not(target_arch = "wasm32"))]
 fn is_mimium_plugin(path: &Path) -> bool {
-    if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-        name.starts_with("mimium_") || name.starts_with("libmimium_")
+    plugin_file_name(path).is_some()
+}
+
+/// Plugins that are not loaded from any directory, because the host provides them as system
+/// plugins. The names are those of the libraries, without the prefix `lib` and the extension.
+///
+/// `guitools` needs the main loop of the host. `symphonia` is only a system plugin on the WASM
+/// backend.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn skipped_by_default(use_wasm_backend: bool) -> &'static [&'static str] {
+    if use_wasm_backend {
+        &["mimium_guitools", "mimium_symphonia"]
     } else {
-        false
+        &["mimium_guitools"]
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_skipped(path: &Path, skip: &[&str]) -> bool {
+    plugin_file_name(path).is_some_and(|name| skip.contains(&name))
+}
+
+/// Name of a plugin library without the prefix `lib` and the extension, such as `mimium_midi`.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_file_name(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let name = stem.strip_prefix("lib").unwrap_or(stem);
+    name.starts_with("mimium_").then_some(name)
+}
+
+/// Library name of a plugin with the given name: `mimium_midi` for `mimium-midi` and `midi`.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_name(plugin_name: &str) -> String {
+    let name = plugin_name.replace('-', "_");
+    format!("mimium_{}", name.strip_prefix("mimium_").unwrap_or(&name))
 }
 
 // -------------------------------------------------------------------------
@@ -1181,6 +1226,18 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(lib_path, Path::new("/test/plugin.dylib"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_plugin_file_name() {
+        let is_file_of = |file: &str, plugin: &str| {
+            plugin_file_name(Path::new(file)) == Some(&library_name(plugin))
+        };
+        assert!(is_file_of("/p/libmimium_midi.so", "mimium-midi"));
+        assert!(is_file_of("mimium_midi.dll", "midi"));
+        assert!(!is_file_of("libmimium_midi_clock.so", "mimium-midi"));
+        assert_eq!(plugin_file_name(Path::new("libother.so")), None);
     }
 
     #[test]
