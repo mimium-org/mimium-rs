@@ -416,6 +416,8 @@ Shared library files must follow the naming convention:
 - Linux: `libmimium_<name>.so`
 - Windows: `mimium_<name>.dll`
 
+`mimium-cli --plugin <FILE>` loads a plugin from any other place, with any file name and the extension for the system. The option can be given several times. Such a plugin takes precedence over one with the same name in the directories above, and it is an error if it cannot be loaded.
+
 ---
 
 ## Integrating C/C++ Libraries

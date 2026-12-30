@@ -28,8 +28,9 @@ use mimium_lang::{
     plugin::Plugin,
     runtime::ProgramPayload,
     utils::{
-        error::{ReportableError, report},
+        error::{ReportableError, SimpleError, report},
         fileloader,
+        metadata::Location,
         miniprint::MiniPrint,
     },
 };
@@ -83,6 +84,11 @@ pub struct Args {
     /// Path to config.toml (default: ~/.mimium/config.toml)
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Load this dynamic plugin, in addition to those in the plugin directories.
+    /// Can be given several times.
+    #[arg(long = "plugin", value_name = "FILE")]
+    pub plugins: Vec<PathBuf>,
 
     /// Change the behavior of `self` in the code. It this is set to true, `| | {self+1}` will return 0 at t=0, which normally returns 1.
     #[arg(long, default_value_t = false)]
@@ -266,6 +272,8 @@ pub struct RunOptions {
     /// Use the WASM backend instead of the native VM.
     use_wasm: bool,
     audio_setting: AudioSetting,
+    /// Dynamic plugins to load besides those in the plugin directories.
+    plugins: Vec<PathBuf>,
     config: Config,
 }
 
@@ -284,6 +292,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -294,6 +303,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -304,6 +314,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -314,6 +325,7 @@ impl RunOptions {
                 with_gui: true,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -324,6 +336,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -337,6 +350,7 @@ impl RunOptions {
                 with_gui: false,
                 use_wasm: false,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -370,6 +384,7 @@ impl RunOptions {
                 with_gui,
                 use_wasm: true,
                 audio_setting: audio_setting.clone(),
+                plugins: args.plugins.clone(),
                 config,
             };
         }
@@ -404,6 +419,7 @@ impl RunOptions {
             with_gui,
             use_wasm: false,
             audio_setting: audio_setting.clone(),
+            plugins: args.plugins.clone(),
             config,
         }
     }
@@ -423,13 +439,18 @@ impl RunOptions {
     }
 }
 
-/// Construct an [`ExecContext`] with the default set of plugins.
+/// Construct an [`ExecContext`] with the default set of plugins and the dynamic plugins in
+/// `plugin_paths`.
+///
+/// Unlike a plugin in a plugin directory, each of `plugin_paths` has to load. They take
+/// precedence over plugins with the same name in these directories.
 pub fn get_default_context(
     path: Option<PathBuf>,
     with_gui: bool,
     use_wasm_backend: bool,
+    plugin_paths: &[PathBuf],
     config: Config,
-) -> ExecContext {
+) -> Result<ExecContext, SimpleError> {
     let plugins: Vec<Box<dyn Plugin>> = vec![];
     let mut ctx = ExecContext::new(plugins.into_iter(), path, config);
 
@@ -437,6 +458,12 @@ pub fn get_default_context(
     #[cfg(not(target_arch = "wasm32"))]
     {
         ctx.init_plugin_loader();
+        plugin_paths.iter().try_for_each(|path| {
+            ctx.load_dynamic_plugin(path).map_err(|e| SimpleError {
+                message: format!("Failed to load the plugin {}: {e}", path.display()),
+                span: Location::default(),
+            })
+        })?;
 
         let mut loaded_count = 0;
 
@@ -498,7 +525,7 @@ pub fn get_default_context(
         ctx.add_system_plugin(mimium_guitools::GuiToolPlugin::headless());
     }
 
-    ctx
+    Ok(ctx)
 }
 
 struct FileRunner {
@@ -766,6 +793,7 @@ impl FileRunner {
                 with_gui: true,
                 use_wasm: self.use_wasm,
                 audio_setting: AudioSetting::default(),
+                plugins: Vec::new(),
                 config: Config::default(),
             },
         });
@@ -935,8 +963,10 @@ pub fn run_file(
         Some(PathBuf::from(fullpath)),
         options.with_gui,
         options.use_wasm || matches!(options.mode, RunMode::EmitWasm { .. }),
+        &options.plugins,
         options.config,
-    );
+    )
+    .map_err(|e| vec![Box::new(e) as Box<dyn ReportableError>])?;
 
     match options.mode {
         RunMode::EmitCst => {
@@ -1327,8 +1357,9 @@ pub fn lib_main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::get_default_context;
-    use mimium_lang::Config;
+    use super::{Args, get_default_context};
+    use clap::Parser;
+    use mimium_lang::{Config, utils::error::ReportableError};
     use std::path::PathBuf;
 
     #[test]
@@ -1355,10 +1386,30 @@ fn dsp(){
             Some(PathBuf::from("tmp/lift_array_code_test.mmm")),
             false,
             false,
+            &[],
             Config::default(),
-        );
+        )
+        .unwrap();
         ctx.prepare_compiler();
         let result = ctx.get_compiler().unwrap().emit_mir(src);
         assert!(result.is_ok(), "emit_mir failed: {result:?}");
+    }
+    #[test]
+    fn missing_plugin_is_an_error() {
+        let args = Args::parse_from([
+            "mimium-cli",
+            "--plugin",
+            "a.so",
+            "--plugin",
+            "b.so",
+            "x.mmm",
+        ]);
+        assert_eq!(args.plugins, [PathBuf::from("a.so"), PathBuf::from("b.so")]);
+        let result = get_default_context(None, false, false, &args.plugins, Config::default());
+        let message = result.err().unwrap().get_message();
+        assert!(
+            message.contains("Failed to load the plugin a.so"),
+            "{message}"
+        );
     }
 }
