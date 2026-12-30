@@ -328,14 +328,18 @@ mod tests {
     use std::time::Duration;
 
     /// Sends a note to the plugin through a virtual MIDI port.
+    ///
+    /// macOS always has a MIDI system, but on Linux the ALSA sequencer can be missing, for
+    /// example in containers.
     #[test]
-    #[ignore = "needs a MIDI system, which containers and CI do not have"]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs the ALSA sequencer")]
     fn receives_notes_after_connecting() {
-        const PORT: &str = "mimium midi test";
+        // The test suite runs in one process per backend at the same time.
+        let port = format!("mimium midi test {}", std::process::id());
 
-        let mut output = MidiOutput::new(PORT)
+        let mut output = MidiOutput::new(&port)
             .expect("no MIDI system")
-            .create_virtual(PORT)
+            .create_virtual(&port)
             .expect("failed to create a virtual port");
 
         let mut plugin = MidiPlugin::try_new().expect("no MIDI system");
@@ -345,7 +349,7 @@ mod tests {
             .ports()
             .iter()
             .filter_map(|port| input.port_name(port).ok())
-            .find(|name| name.contains(PORT));
+            .find(|name| name.contains(&port));
         assert!(plugin.port_name.is_some(), "virtual port not found");
 
         plugin.connect();
