@@ -11,8 +11,8 @@ const MAX_TYPE_DEPTH: usize = 256;
 
 /// Session-independent counterpart of [`Type`].
 ///
-/// Dynamic plugins exchange types in this form, so a change of it needs a new
-/// [`SCHEMA_VERSION`](crate::runtime::ffi_serde::SCHEMA_VERSION).
+/// Dynamic plugins exchange types in this form, so it can only get new variants at the end,
+/// and so can [`PType`]. See [`SCHEMA_VERSION`](crate::runtime::ffi_serde::SCHEMA_VERSION).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum PortableType {
     Primitive(PType),

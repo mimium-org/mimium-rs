@@ -9,7 +9,7 @@
 //! A plugin library must export the following functions:
 //!
 //! - `mimium_plugin_abi() -> *const c_char`
-//!   Returns the identifier of the plugin ABI, which has to equal [`PLUGIN_ABI`].
+//!   Returns the number of the plugin ABI, which has to equal [`PLUGIN_ABI`].
 //!   The loader checks it before it calls anything else.
 //!
 //! - `mimium_plugin_metadata() -> *const PluginMetadata`
@@ -46,23 +46,51 @@ use libloading::{Library, Symbol};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::{ffi::RuntimeHandle, vm_ffi::runtime_handle_from_machine};
 
-/// Identifier of the plugin ABI, compared for equality.
+/// Number of the plugin ABI, compared for equality.
 ///
-/// Only `repr(C)` types and serialized data cross the boundary, but the interface
-/// is not frozen yet. Until then, a plugin has to be built with the same version
-/// of mimium-lang and of the Rust compiler as the host.
-pub const PLUGIN_ABI: &CStr = match CStr::from_bytes_with_nul(
-    concat!(
-        "mimium-",
-        env!("CARGO_PKG_VERSION"),
-        "+rustc-",
-        env!("MIMIUM_RUSTC_VERSION"),
-        "\0"
-    )
-    .as_bytes(),
-) {
-    Ok(abi) => abi,
-    Err(_) => panic!("The plugin ABI contains a null byte"),
+/// A plugin works with every host that has the same number, also if they were built with
+/// other versions of mimium-lang or of the Rust compiler. The number is a string, so that
+/// the type of `mimium_plugin_abi` never has to change.
+///
+/// # When to increase it
+///
+/// The ABI consists of the exports listed in the [module documentation](self), the
+/// `repr(C)` types in their signatures, [`RuntimeHandle`], the format of
+/// [`ffi_serde`](crate::runtime::ffi_serde), and the layout of arguments and results of
+/// runtime functions. Any change to them needs a new number, except:
+///
+/// - A new export that is optional for the host. Older hosts ignore it, and the host has to
+///   work with plugins that do not have it.
+/// - A new function at the end of [`RuntimeVTable`](crate::runtime::ffi::RuntimeVTable).
+///   Plugins have to check `size` before they use it.
+/// - A new variant at the end of a serialized enum. A receiver that does not know it reports
+///   an error for the data that contains it.
+///
+/// `PluginMetadata` and `FfiTypeInfo` cannot grow, because the host reads them by value and
+/// in an array. Put new information in an optional export.
+pub const PLUGIN_ABI: &CStr = c"1";
+
+// The layouts below are part of the ABI. See `PLUGIN_ABI` before changing them.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+
+    assert!(size_of::<PluginCapabilities>() == 3);
+    assert!(offset_of!(PluginCapabilities, has_audio_worker) == 0);
+    assert!(offset_of!(PluginCapabilities, has_macros) == 1);
+    assert!(offset_of!(PluginCapabilities, has_runtime_functions) == 2);
+
+    assert!(size_of::<PluginMetadata>() == 32);
+    assert!(offset_of!(PluginMetadata, name) == 0);
+    assert!(offset_of!(PluginMetadata, version) == 8);
+    assert!(offset_of!(PluginMetadata, author) == 16);
+    assert!(offset_of!(PluginMetadata, capabilities) == 24);
+
+    assert!(size_of::<FfiTypeInfo>() == 32);
+    assert!(offset_of!(FfiTypeInfo, name) == 0);
+    assert!(offset_of!(FfiTypeInfo, type_data) == 8);
+    assert!(offset_of!(FfiTypeInfo, type_len) == 16);
+    assert!(offset_of!(FfiTypeInfo, stage) == 24);
 };
 
 // -------------------------------------------------------------------------
@@ -1025,9 +1053,9 @@ impl std::fmt::Display for PluginLoaderError {
             Self::MissingSymbol(name) => write!(f, "Missing required symbol: {}", name),
             Self::IncompatibleAbi(found) => write!(
                 f,
-                "The plugin was built for {}, but this host needs {}. \
-                 Use a plugin built with the same versions of mimium and Rust",
-                found.as_deref().unwrap_or("an unknown plugin ABI"),
+                "The plugin has the ABI \"{}\", but this version of mimium needs \"{}\". \
+                 Use a version of the plugin that was built for this ABI",
+                found.as_deref().unwrap_or("unknown"),
                 PLUGIN_ABI.to_string_lossy()
             ),
             Self::InvalidMetadata => write!(f, "Invalid or null plugin metadata"),

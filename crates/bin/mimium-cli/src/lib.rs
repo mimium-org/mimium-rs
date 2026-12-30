@@ -94,8 +94,8 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub self_init_0: bool,
 
-    /// Print the identifier of the plugin ABI and exit. Dynamic plugins have to
-    /// be built for the same identifier.
+    /// Print the number of the plugin ABI and exit. Dynamic plugins have to be
+    /// built for the same number.
     #[arg(long, default_value_t = false)]
     pub print_plugin_abi: bool,
 }
