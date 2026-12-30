@@ -397,10 +397,10 @@ fn classify_type(ty: &Type) -> syn::Result<ReturnKind> {
 ///     unsafe {
 ///         let plugin = &mut *(instance as *mut MyPlugin);
 ///         let args_bytes = std::slice::from_raw_parts(args_ptr, args_len);
-///         let args = mimium_lang::runtime::ffi_serde::deserialize_macro_args(args_bytes)
+///         let (args, handles) = mimium_lang::runtime::ffi_serde::deserialize_macro_args(args_bytes)
 ///             .unwrap_or_else(|_| return -1);
 ///         let result = plugin.my_macro(&args);
-///         let result_bytes = mimium_lang::runtime::ffi_serde::serialize_value(&result)
+///         let result_bytes = mimium_lang::runtime::ffi_serde::serialize_value(&result, &handles)
 ///             .unwrap_or_else(|_| return -2);
 ///         let boxed = result_bytes.into_boxed_slice();
 ///         *out_len = boxed.len();
@@ -509,7 +509,6 @@ fn is_value_type(ty: &Type) -> bool {
 /// - `mimium_plugin_metadata()` — static metadata export
 /// - `mimium_plugin_create()` — plugin constructor
 /// - `mimium_plugin_abi()` — identifier of the plugin ABI
-/// - `mimium_plugin_set_interner()` — interner sharing
 /// - `mimium_plugin_free_buffer()` — release of buffers returned by macros
 /// - `mimium_plugin_destroy()` — destructor
 /// - `mimium_plugin_get_function()` — runtime function dispatcher
@@ -966,7 +965,7 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                 unsafe {
                     let plugin = &mut *(instance as *mut #plugin_ty);
                     let args_bytes = ::std::slice::from_raw_parts(args_ptr, args_len);
-                    let args = match ::mimium_lang::runtime::ffi_serde::deserialize_macro_args(args_bytes) {
+                    let (args, handles) = match ::mimium_lang::runtime::ffi_serde::deserialize_macro_args(args_bytes) {
                         Ok(a) => a,
                         Err(e) => {
                             ::mimium_lang::log::error!("Failed to deserialize macro args: {e}");
@@ -974,7 +973,7 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                         }
                     };
                     let result = plugin.#method(&args);
-                    let result_bytes = match ::mimium_lang::runtime::ffi_serde::serialize_value(&result) {
+                    let result_bytes = match ::mimium_lang::runtime::ffi_serde::serialize_value(&result, &handles) {
                         Ok(b) => b,
                         Err(e) => {
                             ::mimium_lang::log::error!("Failed to serialize macro result: {e}");
@@ -1090,13 +1089,6 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn mimium_plugin_set_interner(
-                globals_ptr: *const ::std::ffi::c_void,
-            ) {
-                unsafe { ::mimium_lang::interner::set_external_session_globals(globals_ptr) };
-            }
-
-            #[unsafe(no_mangle)]
             pub extern "C" fn mimium_plugin_destroy(instance: *mut PluginInstance) {
                 if !instance.is_null() {
                     unsafe {
@@ -1159,7 +1151,7 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                                         storage: &mut Vec<(CString, Vec<u8>)>,
                                         infos: &mut Vec<FfiTypeInfo>| -> Option<()> {
                             let name_cstr = CString::new(name_str).ok()?;
-                            let type_bytes = ::bincode::serialize(&ty).ok()?;
+                            let type_bytes = ::mimium_lang::runtime::ffi_serde::serialize_type(ty).ok()?;
                             let name_ptr = name_cstr.as_ptr();
                             let type_ptr = type_bytes.as_ptr();
                             let type_len = type_bytes.len();

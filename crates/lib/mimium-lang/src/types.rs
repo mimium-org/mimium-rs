@@ -678,6 +678,7 @@ impl fmt::Display for Type {
 }
 
 pub mod builder;
+pub(crate) mod portable;
 mod serde_impl;
 
 // #[cfg(test)]
