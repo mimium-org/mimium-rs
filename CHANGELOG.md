@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased
+## v4.2.0
 
 ### Fixed bugs
 
@@ -20,6 +20,7 @@
 ### New features
 
 - `mimium-cli --plugin-dir <DIR>` loads all dynamic plugins in a directory, in addition to those that come with mimium. It fails if one of them cannot be loaded. A plugin that cannot be initialized on this computer is left out with a warning.
+- The release archives contain the license notices of the libraries used in the binaries(#215).
 
 ### Changed behavior
 
@@ -30,6 +31,7 @@
 - Names imported by `use` are now visible only in the module that contains the statement, including the modules nested in it in the same file. Previously they were visible in the whole program, so that modules importing different functions with the same name conflicted. Code that relied on names imported by another module, such as `phasor` after only `use drive::*`, needs its own `use`. `pub use` still exports names, now also for `pub use foo::*`.
 - Paths such as `util::f` now refer to a submodule `util` of the current module before a top-level module with the same name.
 - `use foo::...` is now a compile error when `foo` is already loaded from a different file with different content. Previously the functions of the file loaded first were used silently. `mod foo` loads a file as a submodule instead.
+- `mimium-cli` prints information messages with the prefix `[I]` instead of `[*]`(#215).
 
 ## v4.1.5
 
