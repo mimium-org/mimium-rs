@@ -508,7 +508,7 @@ fn is_value_type(ty: &Type) -> bool {
 ///
 /// - `mimium_plugin_metadata()` — static metadata export
 /// - `mimium_plugin_create()` — plugin constructor
-/// - `mimium_plugin_abi()` — identifier of the plugin ABI
+/// - `mimium_plugin_abi()` — number of the plugin ABI
 /// - `mimium_plugin_free_buffer()` — release of buffers returned by macros
 /// - `mimium_plugin_destroy()` — destructor
 /// - `mimium_plugin_after_main()` — hook called after `main`, if `after_main` is given

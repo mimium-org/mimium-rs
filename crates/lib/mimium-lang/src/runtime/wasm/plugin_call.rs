@@ -71,6 +71,7 @@ unsafe extern "C" fn execute_closure(_rt: *mut c_void, _closure_handle: u64) -> 
 }
 
 static WASM_RUNTIME_VTABLE: RuntimeVTable = RuntimeVTable {
+    size: size_of::<RuntimeVTable>(),
     get_arg_f64,
     set_return_f64,
     get_arg_string,

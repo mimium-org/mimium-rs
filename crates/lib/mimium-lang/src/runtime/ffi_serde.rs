@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Version of the serialized data, which starts each message.
 ///
-/// It has to change with [`FfiValue`], [`FfiExpr`] or the representation of types.
+/// The format is bincode 1 with its default options, and part of the
+/// [plugin ABI](crate::plugin::loader::PLUGIN_ABI). [`FfiValue`], [`FfiExpr`] and
+/// [`PortableType`] can only get new variants at the end. Any other change needs a new
+/// version, and a new number of the plugin ABI.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Expressions nested deeper than this are rejected instead of overflowing the stack.
@@ -355,6 +358,9 @@ pub fn serialize_value(value: &Value, handles: &CodeHandles) -> Result<Vec<u8>, 
 pub fn deserialize_value(bytes: &[u8], handles: &CodeHandles) -> Result<Value, String> {
     decode::<FfiValue>(bytes)?.into_value(&mut |code| code.into_id(handles))
 }
+
+#[cfg(test)]
+mod reference_format;
 
 #[cfg(test)]
 mod tests {

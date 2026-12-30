@@ -52,6 +52,13 @@ jobs:
       - name: Test VM and wasm backends
         shell: bash
         run: scripts/test_all_backends.sh
+      - name: Test plugins built with another version of Rust
+        if: runner.os == 'Linux'
+        env:
+          MIMIUM_TEST_PLUGIN_TOOLCHAIN: "1.90.0"
+        run: |
+          rustup toolchain install "$MIMIUM_TEST_PLUGIN_TOOLCHAIN" --profile minimal
+          cargo test -p mimium-lang --test plugin_loader_test -- --test-threads=1
 
   # Finds dependencies whose license is not reviewed yet, before they break a release.
   third_party_licenses:

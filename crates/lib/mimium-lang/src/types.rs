@@ -14,6 +14,8 @@ use crate::{
 
 /// Basic types that are not boxed.
 /// They should be splitted semantically as the type of `feed x.e`cannot take function type.
+///
+/// The order of the variants is part of the plugin ABI (see [`portable`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PType {
     Unit,

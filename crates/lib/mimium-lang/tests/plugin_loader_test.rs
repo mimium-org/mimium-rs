@@ -13,8 +13,25 @@ use mimium_lang::interner::ToSymbol;
 ///
 /// A plugin is built separately, because `cargo test` neither enables the
 /// feature that exports the plugin functions nor tells where the library is.
+///
+/// If the environment variable `MIMIUM_TEST_PLUGIN_TOOLCHAIN` is set, the plugin is built
+/// with this toolchain of rustup, to test that the plugin ABI does not depend on it.
 fn build_plugin(package: &str, library: &str) -> PathBuf {
-    let output = Command::new(env!("CARGO"))
+    let mut command = match std::env::var("MIMIUM_TEST_PLUGIN_TOOLCHAIN") {
+        Ok(toolchain) => {
+            let mut command = Command::new("rustup");
+            command
+                .args(["run", &toolchain, "cargo"])
+                .env_remove("RUSTC")
+                .env(
+                    "CARGO_TARGET_DIR",
+                    format!("{}/plugins-{toolchain}", env!("CARGO_TARGET_TMPDIR")),
+                );
+            command
+        }
+        Err(_) => Command::new(env!("CARGO")),
+    };
+    let output = command
         .args([
             "build",
             "--package",
