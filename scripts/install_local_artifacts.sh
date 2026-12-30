@@ -30,10 +30,11 @@ binaries=(
 	"mimium-fmt"
 )
 
-plugin_sources=(
-	"libmimium_midi.${plugin_ext}:mimium-midi.${plugin_ext}"
-	"libmimium_symphonia.${plugin_ext}:mimium-symphonia.${plugin_ext}"
-	"libmimium_guitools.${plugin_ext}:mimium-guitools.${plugin_ext}"
+# The loader finds plugins by the names that cargo gives them.
+plugins=(
+	"libmimium_midi.${plugin_ext}"
+	"libmimium_symphonia.${plugin_ext}"
+	"libmimium_guitools.${plugin_ext}"
 )
 
 require_file() {
@@ -53,11 +54,9 @@ for binary in "${binaries[@]}"; do
 	cp "$release_dir/$binary" "$install_root/$binary"
 done
 
-for plugin_spec in "${plugin_sources[@]}"; do
-	source_name="${plugin_spec%%:*}"
-	install_name="${plugin_spec##*:}"
-	require_file "$release_dir/$source_name"
-	cp "$release_dir/$source_name" "$plugin_dir/$install_name"
+for plugin in "${plugins[@]}"; do
+	require_file "$release_dir/$plugin"
+	cp "$release_dir/$plugin" "$plugin_dir/$plugin"
 done
 
 if [[ ! -d "$source_lib_dir" ]]; then
