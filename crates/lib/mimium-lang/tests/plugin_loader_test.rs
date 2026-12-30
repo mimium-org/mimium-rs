@@ -345,3 +345,36 @@ fn test_selected_directory_is_loaded_completely() {
     assert_eq!(loader.load_plugins_from_dir(&dir, skip).unwrap(), 2);
     assert_eq!(loader.loaded_plugins().len(), 2);
 }
+
+/// A missing device must not stop programs that do not need it.
+#[test]
+fn test_plugin_that_cannot_be_initialized_is_left_out() {
+    // The variable must not affect the other tests, so this test runs itself in a new process.
+    const FAILS: &str = "MIMIUM_FIXTURE_FAILS";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("failing_plugins");
+    if std::env::var_os(FAILS).is_some() {
+        let mut loader = PluginLoader::new();
+        assert_eq!(loader.load_all_from_dir(&dir, &[]).unwrap(), 0);
+        assert!(loader.get_type_infos().is_empty());
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        fixture_path().with_extension(DLL_EXTENSION),
+        dir.join("mimium_a").with_extension(DLL_EXTENSION),
+    )
+    .unwrap();
+    assert_eq!(PluginLoader::new().load_all_from_dir(&dir, &[]).unwrap(), 1);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_plugin_that_cannot_be_initialized_is_left_out",
+        ])
+        .env(FAILS, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}

@@ -17,6 +17,13 @@ pub struct FixturePlugin {
 }
 
 impl FixturePlugin {
+    /// Fails if the environment variable is set, like a plugin for a missing device.
+    pub fn try_new() -> Option<Self> {
+        std::env::var_os("MIMIUM_FIXTURE_FAILS")
+            .is_none()
+            .then(Self::default)
+    }
+
     #[mimium_plugin_fn]
     pub fn set_label(&mut self, label: String) {
         self.label = label;
@@ -51,6 +58,7 @@ mimium_export_plugin! {
     plugin_type: FixturePlugin,
     plugin_name: "plugin-fixture",
     plugin_author: "mimium-org",
+    constructor: "try_new",
     after_main: after_main,
     capabilities: {
         has_audio_worker: false,

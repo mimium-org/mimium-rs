@@ -810,7 +810,8 @@ impl PluginLoader {
     ///
     /// Files are chosen by the same naming convention as in the plugin directories. But a
     /// missing directory and a plugin that cannot be loaded are errors here. Libraries in `skip`,
-    /// and those with the same file name as a loaded plugin, are left out with a warning.
+    /// those with the same file name as a loaded plugin, and plugins that cannot be initialized on
+    /// this computer are left out with a warning.
     pub fn load_all_from_dir<P: AsRef<Path>>(
         &mut self,
         dir: P,
@@ -839,11 +840,20 @@ impl PluginLoader {
                 );
                 Ok(count)
             } else {
-                self.load_plugin(path).map_err(|e| match e {
-                    PluginLoaderError::LoadFailed(..) => e,
-                    e => PluginLoaderError::InFile(path.clone(), Box::new(e)),
-                })?;
-                Ok(count + 1)
+                match self.load_plugin(path) {
+                    Ok(()) => Ok(count + 1),
+                    // The file is fine, but the computer lacks something, such as a MIDI system.
+                    // Programs that do not use the plugin still work.
+                    Err(PluginLoaderError::CreateFailed) => {
+                        crate::log::warn!(
+                            "{} could not be initialized, so its functions are not available",
+                            path.display()
+                        );
+                        Ok(count)
+                    }
+                    Err(e @ PluginLoaderError::LoadFailed(..)) => Err(e),
+                    Err(e) => Err(PluginLoaderError::InFile(path.clone(), Box::new(e))),
+                }
             }
         })
     }
