@@ -9,6 +9,13 @@ use super::{RuntimeState, WasmPluginHandleFn};
 use crate::runtime::ffi::{RuntimeHandle, RuntimeVTable};
 use crate::runtime::primitives::Word;
 
+/// Memory for the arguments and results of plugin calls.
+#[derive(Default)]
+pub(super) struct CallBuffers {
+    args: Vec<Word>,
+    results: Vec<Word>,
+}
+
 /// A single call of a plugin function.
 struct PluginCall<'a> {
     args: &'a [Word],
@@ -92,6 +99,7 @@ pub(super) fn register(
     dest_words: Option<usize>,
     handler: WasmPluginHandleFn,
 ) -> Result<(), String> {
+    let result_type = func_type.results().next();
     linker
         .func_new(
             "plugin",
@@ -104,13 +112,18 @@ pub(super) fn register(
                     }
                     _ => (None, params),
                 };
-                let args: Vec<Word> = params.iter().map(val_to_word).collect();
-                let mut words = vec![0; dest_words.unwrap_or(1)];
+                // Buffers are reused, because this runs on the audio thread. A nested call
+                // would only find empty ones.
+                let mut buffers = std::mem::take(&mut caller.data_mut().plugin_call_buffers);
+                buffers.args.clear();
+                buffers.args.extend(params.iter().map(val_to_word));
+                buffers.results.clear();
+                buffers.results.resize(dest_words.unwrap_or(1), 0);
                 let memory = caller.data().memory;
 
                 let mut call = PluginCall {
-                    args: &args,
-                    results: &mut words,
+                    args: &buffers.args,
+                    results: &mut buffers.results,
                     memory: memory.as_ref().map_or(&[], |m| m.data(&caller)),
                 };
                 // SAFETY: `call` outlives the handle and is the type that the vtable expects.
@@ -120,15 +133,18 @@ pub(super) fn register(
                 handler(&mut handle);
 
                 if let (Some(address), Some(memory)) = (dest, memory) {
-                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    memory.write(&mut caller, address, &bytes)?;
-                } else if let Some(result) = results.first_mut() {
-                    *result = match result.ty(&caller)? {
-                        ValType::I64 => Val::I64(words[0] as i64),
-                        ValType::I32 => Val::I32(words[0] as i32),
-                        _ => Val::F64(words[0]),
+                    for (i, word) in buffers.results.iter().enumerate() {
+                        memory.write(&mut caller, address + i * 8, &word.to_le_bytes())?;
+                    }
+                } else if let (Some(result), Some(ty)) = (results.first_mut(), &result_type) {
+                    let word = buffers.results[0];
+                    *result = match ty {
+                        ValType::I64 => Val::I64(word as i64),
+                        ValType::I32 => Val::I32(word as i32),
+                        _ => Val::F64(word),
                     };
                 }
+                caller.data_mut().plugin_call_buffers = buffers;
                 Ok(())
             },
         )

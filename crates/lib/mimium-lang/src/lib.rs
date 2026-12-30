@@ -110,8 +110,6 @@ impl ExecContext {
     /// names to closures.  This method merges all maps into one, in which system
     /// plugins take precedence.  Should be called after compilation but before WASM
     /// module instantiation.
-    ///
-    /// The functions of dynamic plugins must not be called after this context is dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn freeze_wasm_plugin_fns(&mut self) -> Option<runtime::wasm::WasmPluginFnMap> {
         let dynamic_fns = self

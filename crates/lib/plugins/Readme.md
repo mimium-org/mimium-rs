@@ -182,7 +182,7 @@ The WASM backend compiles mimium code to WebAssembly and executes it via Wasmtim
 
 For plugins that provide runtime functions used on the audio thread, add a `wasm_audio_handle` section to `mimium_export_plugin!`. This generates an `into_wasm_plugin_fn_map()` method on your audio handle type, which converts it into a `WasmPluginFnMap` — a map from names to `Arc<dyn Fn(&[f64]) -> Option<f64>>` that the WASM runtime registers as host imports.
 
-Dynamically loaded plugins do not need this. The host calls their functions in `runtime_functions` directly on both backends, and locks the plugin during each call on the WASM backend.
+Dynamically loaded plugins do not need this. The host calls their functions in `runtime_functions` directly on both backends, and locks the plugin during each call.
 
 #### Pattern: Freeze + Audio Handle
 

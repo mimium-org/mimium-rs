@@ -273,6 +273,9 @@ pub struct RuntimeState {
     /// The persistent pool lives BELOW alloc_offset (1024) and is never freed.
     persistent_pool_ptr: u32,
 
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_call_buffers: plugin_call::CallBuffers,
+
     /// Current time (for runtime_get_now)
     pub(crate) current_time: u64,
     /// Sample rate (for runtime_get_samplerate)
@@ -313,6 +316,8 @@ impl Default for RuntimeState {
             // Start the persistent closure-state pool at 3MB, well above the WASM
             // heap (alloc_ptr) region, to avoid overlap with dynamically allocated objects.
             persistent_pool_ptr: 3 * 1024 * 1024,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_call_buffers: Default::default(),
             current_time: 0,
             sample_rate: 44100.0,
         }

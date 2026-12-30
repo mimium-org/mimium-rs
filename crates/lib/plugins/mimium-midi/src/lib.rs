@@ -24,36 +24,45 @@ use std::{
 };
 use wmidi::MidiMessage;
 
-type NoteCallBack = Arc<dyn Fn(f64, f64) + Send + Sync>;
+const NUM_CHANNELS: usize = 16;
 
-#[derive(Default)]
-struct NoteCallBacks(pub [Vec<NoteCallBack>; 16]);
-
-impl NoteCallBacks {
-    pub fn invoke_note_callback(&self, chan: u8, note: u8, vel: u8) {
-        self.0
-            .get(chan as usize)
-            .into_iter()
-            .flatten()
-            .for_each(|cb| cb(note as f64, vel as f64));
-    }
-}
-
+/// The last note of a MIDI channel.
 struct NoteCell {
-    channel: u8,
+    /// NaN until the first note arrives.
     pitch: AtomicF64,
     velocity: AtomicF64,
 }
+
+impl Default for NoteCell {
+    fn default() -> Self {
+        Self {
+            pitch: AtomicF64::new(f64::NAN),
+            velocity: AtomicF64::new(0.0),
+        }
+    }
+}
+
+impl NoteCell {
+    fn set(&self, pitch: f64, velocity: f64) {
+        self.velocity.store(velocity, Ordering::Relaxed);
+        self.pitch.store(pitch, Ordering::Release);
+    }
+
+    fn get(&self) -> Option<(f64, f64)> {
+        let pitch = self.pitch.load(Ordering::Acquire);
+        (!pitch.is_nan()).then(|| (pitch, self.velocity.load(Ordering::Relaxed)))
+    }
+}
+
+type NoteCells = Arc<[NoteCell; NUM_CHANNELS]>;
+
 /// Main module for Midi Plugin.
 pub struct MidiPlugin {
     input: Option<MidiInput>,
     port: OnceCell<MidiInputPort>,
     port_name: Option<String>,
-    note_callbacks: Option<NoteCallBacks>,
-    connection: Option<MidiInputConnection<NoteCallBacks>>,
-    // New fields for macro-based MIDI note handling
-    midi_note_cells: Vec<Arc<NoteCell>>,
-    midi_note_channels: Vec<u8>,
+    connection: Option<MidiInputConnection<NoteCells>>,
+    notes: NoteCells,
 }
 
 impl MidiPlugin {
@@ -66,20 +75,10 @@ impl MidiPlugin {
                 input: Some(input),
                 port: OnceCell::new(),
                 port_name: None,
-                note_callbacks: Some(Default::default()),
                 connection: None,
-                midi_note_cells: Vec::new(),
-                midi_note_channels: Vec::new(),
+                notes: Default::default(),
             }),
             Err(_e) => None,
-        }
-    }
-    fn add_note_callback(&mut self, chan: u8, cb: NoteCallBack) {
-        match self.note_callbacks.as_mut() {
-            Some(v) if chan < 16 => {
-                v.0[chan as usize].push(cb);
-            }
-            _ => {}
         }
     }
     /// This function is exposed to mimium as "set_midi_port(port:string)".
@@ -88,7 +87,7 @@ impl MidiPlugin {
     pub fn set_midi_port(&mut self, port: String) {
         self.port_name = Some(port);
     }
-    /// Macro function for midi_note_mono! that generates unique IDs and returns runtime code
+    /// Macro function for midi_note_mono! that returns runtime code
     /// Arguments: channel:float[0-15], default_note:float[0-127], default_velocity:float[0-127]
     /// Returns: Code that evaluates to a record {pitch:float, velocity:float}
     pub fn midi_note_mono_macro(&mut self, v: &[(Value, TypeNodeId)]) -> Value {
@@ -110,64 +109,40 @@ impl MidiPlugin {
                 return zero;
             }
         };
-        let (uid, cell) = if let Some((uid, cell)) = self
-            .midi_note_cells
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.channel == ch as u8)
-        {
-            (uid, cell.clone())
-        } else {
-            let cell = Arc::new(NoteCell {
-                channel: ch as u8,
-                pitch: AtomicF64::new(default_note),
-                velocity: AtomicF64::new(default_vel),
-            });
-            let uid = self.midi_note_cells.len();
-            self.midi_note_cells.push(cell.clone());
-            (uid, cell)
-        };
+        if !(0.0..NUM_CHANNELS as f64).contains(&ch) {
+            log::error!("midi_note_mono! the channel must be from 0 to 15, but it is {ch}");
+        }
 
-        // Register the callback
-        let cell_c = cell.clone();
-        self.add_note_callback(
-            ch as u8,
-            Arc::new(move |note, vel| {
-                cell_c.pitch.store(note, Ordering::Relaxed);
-                cell_c.velocity.store(vel, Ordering::Relaxed);
-            }),
-        );
-
-        // Generate code that calls __get_midi_note(uid)
+        // Generate code that calls __get_midi_note(channel, default_note, default_velocity).
+        // It does not refer to the state of this instance, because a program compiled in
+        // another process can replace the running one on a hot reload.
+        let args = [ch.trunc(), default_note, default_vel]
+            .map(|n| {
+                Expr::Literal(Literal::Float(n.to_string().to_symbol())).into_id_without_span()
+            })
+            .to_vec();
         Value::Code(
             Expr::Apply(
                 Expr::Var(Self::GET_MIDI_NOTE.to_symbol()).into_id_without_span(),
-                vec![
-                    Expr::Literal(Literal::Float(uid.to_string().to_symbol()))
-                        .into_id_without_span(),
-                ],
+                args,
             )
             .into_id_without_span(),
         )
     }
 
-    /// Runtime function to get MIDI note values by UID.
-    /// Arguments: uid:float (index into midi_note_cells)
-    /// Returns: (pitch, velocity) tuple
+    /// Runtime function to get the last note of a MIDI channel.
+    /// Returns: (pitch, velocity) tuple, which has the defaults until the first note arrives
     #[mimium_plugin_fn]
-    pub fn get_midi_note(&mut self, uid: f64) -> (f64, f64) {
-        let uid = uid as usize;
-        match self.midi_note_cells.get(uid) {
-            Some(cell) => {
-                let pitch = cell.pitch.load(Ordering::Relaxed);
-                let velocity = cell.velocity.load(Ordering::Relaxed);
-                (pitch, velocity)
-            }
-            None => {
-                log::error!("Invalid MIDI note UID: {uid}");
-                (0.0, 0.0)
-            }
-        }
+    pub fn get_midi_note(
+        &mut self,
+        channel: f64,
+        default_note: f64,
+        default_velocity: f64,
+    ) -> (f64, f64) {
+        self.notes
+            .get(channel as usize)
+            .and_then(NoteCell::get)
+            .unwrap_or((default_note, default_velocity))
     }
 
     /// Connect to the MIDI device chosen by `set_midi_port`, or to the first one.
@@ -197,25 +172,15 @@ impl MidiPlugin {
             let res = self.input.take().unwrap().connect(
                 p,
                 &name,
-                |_stamp, message, cbs: &mut NoteCallBacks| {
-                    let msg = MidiMessage::from_bytes(message);
-                    if let Ok(m) = msg {
-                        match m {
-                            MidiMessage::NoteOff(channel, note, _vel) => {
-                                cbs.invoke_note_callback(channel.index(), u8::from(note), 0);
-                            }
-                            MidiMessage::NoteOn(channel, note, vel) => {
-                                cbs.invoke_note_callback(
-                                    channel.index(),
-                                    u8::from(note),
-                                    vel.into(),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
+                |_stamp, message, notes: &mut NoteCells| {
+                    let (channel, note, velocity) = match MidiMessage::from_bytes(message) {
+                        Ok(MidiMessage::NoteOff(channel, note, _)) => (channel, note, 0),
+                        Ok(MidiMessage::NoteOn(channel, note, vel)) => (channel, note, vel.into()),
+                        _ => return,
+                    };
+                    notes[channel.index() as usize].set(u8::from(note) as f64, velocity as f64);
                 },
-                self.note_callbacks.take().unwrap(),
+                self.notes.clone(),
             );
             match res {
                 Ok(c) => self.connection = Some(c),
@@ -284,7 +249,7 @@ impl SystemPlugin for MidiPlugin {
         let get_midi_note = SysPluginSignature::new(
             Self::GET_MIDI_NOTE,
             get_midi_note_f,
-            function!(vec![numeric!()], record_ty),
+            function!(vec![numeric!(), numeric!(), numeric!()], record_ty),
         );
 
         vec![setport, midi_note_macro, get_midi_note]
@@ -345,7 +310,7 @@ mimium_export_plugin! {
         {
             name: "__get_midi_note",
             ty_expr: function!(
-                vec![numeric!()],
+                vec![numeric!(), numeric!(), numeric!()],
                 Type::Record(vec![
                     RecordTypeField::new("pitch".to_symbol(), numeric!(), false),
                     RecordTypeField::new("velocity".to_symbol(), numeric!(), false),
@@ -383,14 +348,13 @@ mod tests {
             .find(|name| name.contains(PORT));
         assert!(plugin.port_name.is_some(), "virtual port not found");
 
-        let args = [0.0, 69.0, 0.0].map(|n| (Value::Number(n), numeric!()));
-        plugin.midi_note_mono_macro(&args);
         plugin.connect();
+        assert_eq!(plugin.__get_midi_note_impl(0.0, 69.0, 0.0), (69.0, 0.0));
 
         output.send(&[0x90, 60, 100]).expect("failed to send");
         let received = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            plugin.__get_midi_note_impl(0.0) == (60.0, 100.0)
+            plugin.__get_midi_note_impl(0.0, 69.0, 0.0) == (60.0, 100.0)
         });
         assert!(received, "the note did not arrive");
     }

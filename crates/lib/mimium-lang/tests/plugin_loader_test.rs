@@ -103,6 +103,8 @@ fn test_plugin_functions_and_after_main_on_wasm() {
     runtime.run_main().unwrap();
     ctx.run_wasm_after_main(runtime.engine_mut());
 
+    // The handlers keep the plugin alive.
+    drop(ctx);
     let result = runtime.engine_mut().execute_dsp(&[]).unwrap();
     assert_eq!(f64::from_bits(result[0]), FIXTURE_RESULT);
 }

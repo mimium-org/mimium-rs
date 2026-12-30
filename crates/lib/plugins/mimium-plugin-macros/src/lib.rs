@@ -1154,9 +1154,6 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
             }
 
             // -- Type info export
-            static mut TYPE_INFO_STORAGE: Option<Vec<(CString, Vec<u8>)>> = None;
-            static mut FFI_TYPE_INFOS: Option<Vec<FfiTypeInfo>> = None;
-
             #[unsafe(no_mangle)]
             pub extern "C" fn mimium_plugin_get_type_infos(
                 out_len: *mut usize,
@@ -1164,41 +1161,41 @@ fn generate_plugin_exports(input: &PluginExportInput) -> syn::Result<proc_macro2
                 if out_len.is_null() {
                     return ::std::ptr::null();
                 }
-                unsafe {
-                    if (*::std::ptr::addr_of!(TYPE_INFO_STORAGE)).is_none() {
-                        let mut storage: Vec<(CString, Vec<u8>)> = Vec::new();
-                        let mut infos: Vec<FfiTypeInfo> = Vec::new();
+                // The infos point into the storage, so both are kept together.
+                static TYPE_INFOS: ::std::sync::OnceLock<(
+                    Vec<(CString, Vec<u8>)>,
+                    Vec<FfiTypeInfo>,
+                )> = ::std::sync::OnceLock::new();
+                let (_storage, infos) = TYPE_INFOS.get_or_init(|| {
+                    let mut storage: Vec<(CString, Vec<u8>)> = Vec::new();
+                    let mut infos: Vec<FfiTypeInfo> = Vec::new();
 
-                        let add_info = |name_str: &str,
-                                        ty: ::mimium_lang::interner::TypeNodeId,
-                                        stage: u8,
-                                        storage: &mut Vec<(CString, Vec<u8>)>,
-                                        infos: &mut Vec<FfiTypeInfo>| -> Option<()> {
-                            let name_cstr = CString::new(name_str).ok()?;
-                            let type_bytes = ::mimium_lang::runtime::ffi_serde::serialize_type(ty).ok()?;
-                            let name_ptr = name_cstr.as_ptr();
-                            let type_ptr = type_bytes.as_ptr();
-                            let type_len = type_bytes.len();
-                            storage.push((name_cstr, type_bytes));
-                            infos.push(FfiTypeInfo {
-                                name: name_ptr,
-                                type_data: type_ptr,
-                                type_len,
-                                stage,
-                            });
-                            Some(())
-                        };
+                    let add_info = |name_str: &str,
+                                    ty: ::mimium_lang::interner::TypeNodeId,
+                                    stage: u8,
+                                    storage: &mut Vec<(CString, Vec<u8>)>,
+                                    infos: &mut Vec<FfiTypeInfo>| -> Option<()> {
+                        let name_cstr = CString::new(name_str).ok()?;
+                        let type_bytes = ::mimium_lang::runtime::ffi_serde::serialize_type(ty).ok()?;
+                        let name_ptr = name_cstr.as_ptr();
+                        let type_ptr = type_bytes.as_ptr();
+                        let type_len = type_bytes.len();
+                        storage.push((name_cstr, type_bytes));
+                        infos.push(FfiTypeInfo {
+                            name: name_ptr,
+                            type_data: type_ptr,
+                            type_len,
+                            stage,
+                        });
+                        Some(())
+                    };
 
-                        #(#type_info_entries)*
+                    #(#type_info_entries)*
 
-                        TYPE_INFO_STORAGE = Some(storage);
-                        FFI_TYPE_INFOS = Some(infos);
-                    }
-
-                    let infos = (*::std::ptr::addr_of!(FFI_TYPE_INFOS)).as_ref().unwrap();
-                    *out_len = infos.len();
-                    infos.as_ptr()
-                }
+                    (storage, infos)
+                });
+                unsafe { *out_len = infos.len() };
+                infos.as_ptr()
             }
         };
 
