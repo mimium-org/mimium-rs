@@ -11,6 +11,9 @@
 //!   `_mimium_schedule_at`, and
 //! * The caller that drives per-sample execution (e.g. the test runner or
 //!   `WasmDspRuntime`), which calls [`drain_due_tasks`] each tick.
+//!
+//! Tasks refer to closures in the memory of a single program, so the next program of a hot
+//! swap gets a handle of its own.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -28,6 +31,10 @@ struct SharedState {
     tasks: BinaryHeap<Reverse<Task>>,
     /// Current time (samples). Updated by the driver before draining.
     current_time: u64,
+    /// True for a program that replaces a running one. It can schedule tasks at absolute times
+    /// that have already passed, in `main` or in the tasks that follow. Each runs at the next
+    /// sample.
+    accepts_past: bool,
 }
 
 /// Handle for driving the scheduler from the WASM host side.
@@ -39,6 +46,16 @@ pub struct WasmSchedulerHandle {
 }
 
 impl WasmSchedulerHandle {
+    /// Create a handle for a program that replaces a running one.
+    fn for_next_program() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SharedState {
+                accepts_past: true,
+                ..Default::default()
+            })),
+        }
+    }
+
     /// Update the current time. Call this once per sample *before*
     /// [`drain_due_tasks`].
     pub fn set_current_time(&self, time: u64) {
@@ -69,6 +86,15 @@ impl WasmSchedulerHandle {
     /// multiple times (or cloning the handle first) always operates on the
     /// same shared task queue.
     pub fn into_wasm_plugin_fn_map(&self) -> mimium_lang::runtime::wasm::WasmPluginFnMap {
+        let mut map = self.schedule_fn_map();
+        map.add_worker_factory(Arc::new(|| {
+            let handle = Self::for_next_program();
+            (handle.schedule_fn_map(), Box::new(handle))
+        }));
+        map
+    }
+
+    fn schedule_fn_map(&self) -> mimium_lang::runtime::wasm::WasmPluginFnMap {
         let state = Arc::clone(&self.state);
         let schedule_fn: mimium_lang::runtime::wasm::WasmPluginFn =
             Arc::new(move |args: &[f64]| -> Option<f64> {
@@ -82,7 +108,7 @@ impl WasmSchedulerHandle {
                 let closure_addr = args[1] as i64;
 
                 let mut s = state.lock().unwrap();
-                if when <= s.current_time {
+                if !s.accepts_past && when <= s.current_time {
                     panic!(
                         "Scheduled time {} must be in the future (current time: {})",
                         when, s.current_time

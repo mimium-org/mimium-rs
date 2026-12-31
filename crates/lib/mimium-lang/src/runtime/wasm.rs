@@ -160,6 +160,12 @@ pub type WasmPluginFn = std::sync::Arc<dyn Fn(&[f64]) -> Option<f64> + Send + Sy
 pub type WasmPluginHandleFn =
     std::sync::Arc<dyn Fn(&mut crate::runtime::ffi::RuntimeHandle) + Send + Sync>;
 
+/// Creates the state of a plugin that belongs to a single program: an audio worker, and the
+/// functions that share state with it.
+pub type WasmWorkerFactory = std::sync::Arc<
+    dyn Fn() -> (WasmPluginFnMap, Box<dyn WasmSystemPluginAudioWorker>) + Send + Sync,
+>;
+
 /// A map of plugin function names to their implementations.
 ///
 /// Plugin authors create this map from their audio handle (e.g. via
@@ -169,6 +175,7 @@ pub type WasmPluginHandleFn =
 pub struct WasmPluginFnMap {
     fns: HashMap<String, WasmPluginFn>,
     handle_fns: HashMap<String, WasmPluginHandleFn>,
+    worker_factories: Vec<WasmWorkerFactory>,
 }
 
 impl WasmPluginFnMap {
@@ -206,6 +213,29 @@ impl WasmPluginFnMap {
             .handle_fns
             .into_iter()
             .for_each(|(name, fun)| self.insert_handle_fn(name, fun));
+        self.worker_factories.extend(other.worker_factories);
+    }
+
+    /// Register how to create the state of a plugin for the next program of a hot swap.
+    pub fn add_worker_factory(&mut self, factory: WasmWorkerFactory) {
+        self.worker_factories.push(factory);
+    }
+
+    /// Functions and audio workers for the next program of a hot swap.
+    ///
+    /// `main` of the next program runs while the current one is still playing, so functions
+    /// that belong to an audio worker must not be shared between the two. Pass the workers to
+    /// [`WasmEngine::set_audioworkers_for_swap`](engine::WasmEngine::set_audioworkers_for_swap).
+    pub fn for_next_program(&self) -> (Self, Vec<Box<dyn WasmSystemPluginAudioWorker>>) {
+        self.worker_factories.iter().fold(
+            (self.clone(), Vec::new()),
+            |(mut fns, mut workers), factory| {
+                let (worker_fns, worker) = factory();
+                fns.extend(worker_fns);
+                workers.push(worker);
+                (fns, workers)
+            },
+        )
     }
 }
 

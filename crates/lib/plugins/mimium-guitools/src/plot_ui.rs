@@ -11,6 +11,12 @@ pub(crate) struct PlotUi {
     has_data: bool,
 }
 impl PlotUi {
+    /// Take the values that were sent and not drawn yet.
+    #[cfg(test)]
+    pub(crate) fn take_received(&mut self) -> Vec<f64> {
+        self.buf.pop_iter().collect()
+    }
+
     pub fn new(label: &str, buf: HeapCons<f64>, color: Color32) -> Self {
         let local_buf = (0..4096).map(|_| 0.0).collect();
 

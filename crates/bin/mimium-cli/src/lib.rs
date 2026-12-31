@@ -44,6 +44,12 @@ use notify::{Event, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(not(target_arch = "wasm32"))]
 use mimium_lang::mir::StateType;
 #[cfg(not(target_arch = "wasm32"))]
 use mimium_lang::plugin::ExtFunTypeInfo;
@@ -557,6 +563,8 @@ struct OldWasmProgram {
     ext_fns: Vec<ExtFunTypeInfo>,
     /// Frozen WASM plugin host handlers (e.g. ProbeValue intercepts).
     plugin_fns: Option<mimium_lang::runtime::wasm::WasmPluginFnMap>,
+    /// Time in samples of the running program.
+    clock: Arc<AtomicU64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -658,9 +666,14 @@ impl FileRunner {
     fn try_prewarm_wasm_global_state(
         wasm_bytes: &[u8],
         ext_fns: &[ExtFunTypeInfo],
-        plugin_fns: Option<mimium_lang::runtime::wasm::WasmPluginFnMap>,
+        plugin_fns: Option<&mimium_lang::runtime::wasm::WasmPluginFnMap>,
+        now: u64,
     ) -> Result<PreparedWasmSwapData, String> {
         use mimium_lang::runtime::wasm::engine::{WasmDspRuntime, WasmEngine};
+
+        let (plugin_fns, audioworkers) = plugin_fns
+            .map(|fns| fns.for_next_program())
+            .map_or((None, None), |(fns, workers)| (Some(fns), Some(workers)));
 
         let mut engine = WasmEngine::new(ext_fns, plugin_fns)
             .map_err(|e| format!("failed to create prewarm wasm engine: {e}"))?;
@@ -668,6 +681,13 @@ impl FileRunner {
         engine
             .load_module(wasm_bytes)
             .map_err(|e| format!("failed to load module for prewarm: {e}"))?;
+        if let Some(workers) = audioworkers {
+            engine.set_audioworkers_for_swap(workers);
+        }
+        // `main` can read `now`, for example to schedule its first task.
+        if let Some(module) = engine.current_module_mut() {
+            module.set_current_time(now);
+        }
 
         let mut runtime = WasmDspRuntime::new(engine, None, None);
 
@@ -712,9 +732,17 @@ impl FileRunner {
         let plugin_fns = old_program
             .as_ref()
             .and_then(|program| program.plugin_fns.clone());
+        let clock = old_program
+            .as_ref()
+            .map(|program| program.clock.clone())
+            .unwrap_or_default();
 
-        let prepared_swap_data =
-            Self::try_prewarm_wasm_global_state(&bytes, ext_fns, plugin_fns.clone())?;
+        let prepared_swap_data = Self::try_prewarm_wasm_global_state(
+            &bytes,
+            ext_fns,
+            plugin_fns.as_ref(),
+            clock.load(Ordering::Relaxed),
+        )?;
 
         let state_patch_plan = Self::build_required_state_patch_plan(
             previous_skeleton,
@@ -734,7 +762,7 @@ impl FileRunner {
             state_patch_plan,
             prewarmed_global_state,
         };
-        self.update_old_program(dsp_state_skeleton, ext_fns.to_vec(), plugin_fns);
+        self.update_old_program(dsp_state_skeleton, ext_fns.to_vec(), plugin_fns, clock);
 
         Ok(payload)
     }
@@ -765,12 +793,14 @@ impl FileRunner {
         dsp_state_skeleton: Option<StateTreeSkeleton<StateType>>,
         ext_fns: Vec<ExtFunTypeInfo>,
         plugin_fns: Option<mimium_lang::runtime::wasm::WasmPluginFnMap>,
+        clock: Arc<AtomicU64>,
     ) {
         if let Ok(mut guard) = self.old_program.lock() {
             *guard = Some(OldWasmProgram {
                 dsp_state_skeleton,
                 ext_fns,
                 plugin_fns,
+                clock,
             });
         }
     }
@@ -1017,7 +1047,6 @@ pub fn run_file(
         RunMode::EmitWasm { output } => {
             use mimium_lang::utils::metadata::Location;
             use std::io::Write;
-            use std::sync::Arc;
 
             ctx.prepare_compiler();
             let ext_fns = ctx.get_extfun_types();
@@ -1063,7 +1092,6 @@ pub fn run_file(
             use mimium_lang::compiler::wasmgen::WasmGenerator;
             use mimium_lang::runtime::wasm::engine::{WasmDspRuntime, WasmEngine};
             use mimium_lang::utils::metadata::Location;
-            use std::sync::Arc;
 
             ctx.prepare_compiler();
             let mut ext_fns = ctx.get_extfun_types();
@@ -1121,6 +1149,7 @@ pub fn run_file(
             let _ = wasm_runtime.run_main();
             ctx.run_wasm_after_main(wasm_runtime.engine_mut());
 
+            let clock = wasm_runtime.clock();
             let runtimedata = RuntimeData::new_from_runtime(Box::new(wasm_runtime));
 
             // Use the standard audio driver infrastructure
@@ -1155,6 +1184,7 @@ pub fn run_file(
                     dsp_state_skeleton: dsp_skeleton,
                     ext_fns,
                     plugin_fns: plugin_fns_for_hotswap,
+                    clock,
                 }),
                 Some(retire_rx),
             );
@@ -1171,7 +1201,6 @@ pub fn run_file(
             use mimium_lang::compiler::wasmgen::WasmGenerator;
             use mimium_lang::runtime::wasm::engine::{WasmDspRuntime, WasmEngine};
             use mimium_lang::utils::metadata::Location;
-            use std::sync::Arc;
 
             let mut driver = options.get_driver();
 
@@ -1228,6 +1257,7 @@ pub fn run_file(
             let _ = wasm_runtime.run_main();
             ctx.run_wasm_after_main(wasm_runtime.engine_mut());
 
+            let clock = wasm_runtime.clock();
             let runtimedata = RuntimeData::new_from_runtime(Box::new(wasm_runtime));
 
             // Get main loop from system plugins (e.g., GUI)
@@ -1260,6 +1290,7 @@ pub fn run_file(
                     dsp_state_skeleton: dsp_skeleton,
                     ext_fns,
                     plugin_fns: plugin_fns_for_hotswap,
+                    clock,
                 }),
                 Some(retire_rx),
             );
@@ -1431,5 +1462,92 @@ fn dsp(){
         assert_eq!(args.plugin_dirs, dirs);
         assert_eq!(args.file.as_deref(), Some("x.mmm"));
         assert!(args.mode.emit_wasm);
+    }
+
+    /// Output of a program that is swapped in while the same program plays at `SWAP_TIME`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_after_wasm_hot_swap(src: &str) -> Vec<f64> {
+        use super::FileRunner;
+        use mimium_lang::{
+            compiler::wasmgen::read_dsp_state_skeleton,
+            runtime::{
+                DspRuntime, ProgramPayload, Time,
+                wasm::engine::{WasmDspRuntime, WasmEngine},
+            },
+        };
+        use std::sync::atomic::Ordering;
+
+        const SWAP_TIME: u64 = 100;
+        const PLAY_LEN: u64 = 4;
+
+        let mut ctx = get_default_context(None, false, true, &[], Config::default()).unwrap();
+        ctx.prepare_compiler();
+        let output = ctx.get_compiler().unwrap().emit_wasm(src);
+        let output = output.unwrap_or_else(|_| panic!("compile failed:\n{src}"));
+        let plugin_fns = ctx.freeze_wasm_plugin_fns();
+        let workers = ctx.generate_wasm_audioworkers();
+        let mut engine = WasmEngine::new(&output.ext_fns, plugin_fns.clone()).unwrap();
+        engine.load_module(&output.bytes).unwrap();
+        let skeleton = read_dsp_state_skeleton(&output.bytes);
+        let mut runtime = WasmDspRuntime::new(engine, output.io_channels, skeleton.clone());
+        runtime.set_wasm_audioworkers(workers);
+        runtime.run_main().unwrap();
+        (0..SWAP_TIME).for_each(|t| {
+            runtime.run_dsp(Time(t));
+        });
+
+        let prepared = FileRunner::try_prewarm_wasm_global_state(
+            &output.bytes,
+            &output.ext_fns,
+            plugin_fns.as_ref(),
+            runtime.clock().load(Ordering::Relaxed),
+        )
+        .unwrap();
+        let state_patch_plan = FileRunner::build_required_state_patch_plan(
+            skeleton.clone(),
+            skeleton.as_ref(),
+            prepared.prewarmed_global_state.len(),
+        );
+        // The running program goes on until the new one is swapped in.
+        runtime.run_dsp(Time(SWAP_TIME));
+        assert!(runtime.try_hot_swap(ProgramPayload::WasmModule {
+            bytes: output.bytes,
+            prepared_engine: prepared.prepared_engine,
+            dsp_state_skeleton: skeleton,
+            state_patch_plan,
+            prewarmed_global_state: prepared.prewarmed_global_state,
+        }));
+        (SWAP_TIME + 1..=SWAP_TIME + PLAY_LEN)
+            .map(|t| {
+                assert_eq!(runtime.run_dsp(Time(t)), 0);
+                runtime.get_output(1)[0]
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_hot_swap_restarts_scheduled_tasks() {
+        let counter = |start: &str| {
+            format!(
+                "let x = 0.0\nfn tick(){{\n x = x + 1.0\n tick@(now + 1.0)\n}}\nlet _ = tick@({start})\nfn dsp(){{ x }}"
+            )
+        };
+        // An absolute time that has passed when the program is swapped in.
+        assert_eq!(
+            play_after_wasm_hot_swap(&counter("1.0")),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        // Every task schedules the next one at an absolute time, which has passed as well.
+        let absolute_times = "let x = 0.0\nlet t = 1.0\nfn tick(){\n x = x + 1.0\n t = t + 2.0\n tick@(t)\n}\nlet _ = tick@(t)\nfn dsp(){ x }";
+        assert_eq!(
+            play_after_wasm_hot_swap(absolute_times),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        // `now` is 99 in `main`, so that the first task is due at sample 102.
+        assert_eq!(
+            play_after_wasm_hot_swap(&counter("now + 3.0")),
+            [0.0, 1.0, 2.0, 3.0]
+        );
     }
 }

@@ -2,7 +2,7 @@ use mimium_audiodriver::{
     backends::local_buffer::LocalBufferDriver,
     driver::{Driver, RuntimeData},
 };
-use mimium_lang::{ExecContext, plugin::Plugin};
+use mimium_lang::{ExecContext, plugin::Plugin, runtime::ProgramPayload};
 use mimium_test::*;
 use wasm_bindgen_test::*;
 
@@ -55,6 +55,59 @@ fn scheduler_reactive_interval1() {
     let res = run_file_with_scheduler("scheduler_reactive_interval1.mmm", 10).unwrap();
     let ans = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
     assert_eq!(res, ans);
+}
+
+/// Plays the program, replaces it with itself while it plays, and returns what it plays next.
+fn play_after_hot_swap(src: &str) -> Vec<f64> {
+    const PLAY_LEN: usize = 4;
+    let mut driver = LocalBufferDriver::new(PLAY_LEN);
+    let driverplug: Box<dyn Plugin> = Box::new(driver.get_as_plugin());
+    let mut ctx = ExecContext::new([driverplug].into_iter(), None, Default::default());
+    ctx.add_system_plugin(mimium_scheduler::get_default_scheduler_plugin());
+    ctx.prepare_machine(src).unwrap();
+    let _ = ctx.run_main();
+    driver.init(RuntimeData::try_from(&mut ctx).unwrap(), None);
+    driver.play();
+    let program = ctx.get_compiler().unwrap().emit_bytecode(src).unwrap();
+    let runtime = driver.vmdata.as_mut().unwrap();
+    assert!(runtime.resume_with_program(ProgramPayload::VmProgram(program)));
+    driver.play();
+    driver.get_generated_samples().to_vec()
+}
+
+/// The time of the first task has passed already when the program is replaced.
+#[wasm_bindgen_test(unsupported = test)]
+fn hot_swap_runs_past_tasks_at_once() {
+    let (_, src) = load_src("scheduler_counter.mmm");
+    assert_eq!(play_after_hot_swap(&src), [1.0, 2.0, 3.0, 4.0]);
+}
+
+/// Every task schedules the next one at an absolute time, which has passed as well.
+#[wasm_bindgen_test(unsupported = test)]
+fn hot_swap_catches_up_with_past_tasks() {
+    let src = "let x = 0.0
+let t = 1.0
+fn tick(){
+    x = x + 1.0
+    t = t + 2.0
+    tick@(t)
+}
+let _ = tick@(t)
+fn dsp(){ x }";
+    assert_eq!(play_after_hot_swap(src), [1.0, 2.0, 3.0, 4.0]);
+}
+
+/// Tasks of the replaced program refer to closures that do not exist anymore.
+#[wasm_bindgen_test(unsupported = test)]
+fn hot_swap_drops_scheduled_tasks() {
+    let src = "let x = 0.0
+fn tick(){
+    x = x + 1.0
+    tick@(now + 1.0)
+}
+let _ = tick@(now + 1.0)
+fn dsp(){ x }";
+    assert_eq!(play_after_hot_swap(src), [0.0, 1.0, 2.0, 3.0]);
 }
 
 fn prep_gc_test_machine(times: usize, src: &str) -> LocalBufferDriver {

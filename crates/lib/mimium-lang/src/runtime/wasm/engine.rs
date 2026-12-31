@@ -8,7 +8,11 @@ use crate::mir::StateType;
 use crate::runtime::primitives::Word;
 use crate::runtime::{DspRuntime, ProgramPayload, ReturnCode, Time};
 use state_tree::tree::StateTreeSkeleton;
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 
 /// High-level WASM execution engine
 pub struct WasmEngine {
@@ -16,6 +20,8 @@ pub struct WasmEngine {
     current_module: Option<WasmModule>,
     /// Specialized typed caller for the `dsp` export; avoids Val/Vec overhead.
     dsp_caller: Option<DspCaller>,
+    /// Audio workers that belong to the program of this engine, while it is not running.
+    audioworkers: Option<Vec<Box<dyn super::WasmSystemPluginAudioWorker>>>,
 }
 
 impl WasmEngine {
@@ -34,6 +40,7 @@ impl WasmEngine {
             runtime,
             current_module: None,
             dsp_caller: None,
+            audioworkers: None,
         })
     }
 
@@ -45,7 +52,18 @@ impl WasmEngine {
             runtime,
             current_module: None,
             dsp_caller: None,
+            audioworkers: None,
         })
+    }
+
+    /// Set the audio workers that replace the running ones when this engine is swapped in.
+    ///
+    /// Without this call, the running workers are kept.
+    pub fn set_audioworkers_for_swap(
+        &mut self,
+        workers: Vec<Box<dyn super::WasmSystemPluginAudioWorker>>,
+    ) {
+        self.audioworkers = Some(workers);
     }
 
     /// Load a WASM module for execution
@@ -184,6 +202,8 @@ pub struct WasmDspRuntime {
     dsp_args_buf: Vec<Word>,
     /// Reusable buffer for DSP function return values (avoids per-sample allocation).
     dsp_result_buf: Vec<Word>,
+    /// Time of the sample that was processed last.
+    clock: Arc<AtomicU64>,
 }
 
 impl WasmDspRuntime {
@@ -209,7 +229,13 @@ impl WasmDspRuntime {
             retired_engine_sender: None,
             dsp_args_buf: Vec::new(),
             dsp_result_buf: Vec::new(),
+            clock: Arc::default(),
         }
+    }
+
+    /// Time in samples of the running program, which can be read from any thread.
+    pub fn clock(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.clock)
     }
 
     /// Set the sample rate used by the runtime.
@@ -273,6 +299,7 @@ impl WasmDspRuntime {
 
 impl DspRuntime for WasmDspRuntime {
     fn run_dsp(&mut self, time: Time) -> ReturnCode {
+        self.clock.store(time.0, Ordering::Relaxed);
         // Single module access: update current_time and read alloc_ptr together.
         let saved_alloc_ptr = if let Some(module) = self.engine.current_module_mut() {
             module.set_current_time(time.0);
@@ -386,6 +413,11 @@ impl DspRuntime for WasmDspRuntime {
         // go back to the old engine, which is dropped on a non-RT thread.
         let mut old_engine = std::mem::replace(&mut self.engine, *prepared_engine);
         self.set_sample_rate(self.sample_rate);
+        if let Some(workers) = self.engine.audioworkers.take() {
+            // The old workers refer to closures of the old engine, and are dropped with it.
+            old_engine.audioworkers =
+                Some(std::mem::replace(&mut self.sys_plugin_workers, workers));
+        }
 
         let old_data = old_engine
             .current_module_mut()

@@ -457,6 +457,40 @@ fn slider_value_record_macro() {
     assert_eq!(res, ans);
 }
 
+/// When a file is reloaded, macros run on the compiler thread while the audio thread plays.
+#[test]
+fn slider_and_probe_during_recompilation() {
+    let mut driver = mimium_audiodriver::backends::local_buffer::LocalBufferDriver::new(1);
+    let audiodriverplug: Box<dyn mimium_lang::plugin::Plugin> = Box::new(driver.get_as_plugin());
+    let mut ctx = mimium_lang::ExecContext::new(
+        [audiodriverplug].into_iter(),
+        None,
+        mimium_lang::Config::default(),
+    );
+    ctx.add_system_plugin(mimium_guitools::GuiToolPlugin::headless());
+    ctx.prepare_machine("fn dsp(){ Control!(\"a\", 1.0) |> Probe!(\"p\") }")
+        .unwrap();
+    let _ = ctx.run_main();
+    driver.init(RuntimeData::try_from(&mut ctx).unwrap(), None);
+
+    {
+        // Macros hold this borrow while they run.
+        let _macro_side = ctx.get_system_plugins().next().unwrap().borrow_inner_mut();
+        driver.play();
+        assert_eq!(driver.get_generated_samples(), [1.0]);
+    }
+
+    let program = ctx
+        .get_compiler()
+        .unwrap()
+        .emit_bytecode("fn dsp(){ (Control!(\"a\", 1.0) + Control!(\"b\", 2.0)) |> Probe!(\"q\") }")
+        .unwrap();
+    let payload = mimium_lang::runtime::ProgramPayload::VmProgram(program);
+    assert!(driver.vmdata.as_mut().unwrap().resume_with_program(payload));
+    driver.play();
+    assert_eq!(driver.get_generated_samples(), [3.0]);
+}
+
 #[wasm_bindgen_test(unsupported = test)]
 fn module_visibility_fail() {
     // Test that private module members cannot be accessed from outside
