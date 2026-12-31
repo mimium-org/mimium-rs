@@ -87,9 +87,12 @@ impl WasmSchedulerHandle {
     /// same shared task queue.
     pub fn into_wasm_plugin_fn_map(&self) -> mimium_lang::runtime::wasm::WasmPluginFnMap {
         let mut map = self.schedule_fn_map();
-        map.add_worker_factory(Arc::new(|| {
+        map.add_factory(Arc::new(|_wasm| {
             let handle = Self::for_next_program();
-            (handle.schedule_fn_map(), Box::new(handle))
+            mimium_lang::runtime::wasm::WasmPluginInstance {
+                fns: handle.schedule_fn_map(),
+                audioworker: Some(Box::new(handle)),
+            }
         }));
         map
     }

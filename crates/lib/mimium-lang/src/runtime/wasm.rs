@@ -160,11 +160,15 @@ pub type WasmPluginFn = std::sync::Arc<dyn Fn(&[f64]) -> Option<f64> + Send + Sy
 pub type WasmPluginHandleFn =
     std::sync::Arc<dyn Fn(&mut crate::runtime::ffi::RuntimeHandle) + Send + Sync>;
 
-/// Creates the state of a plugin that belongs to a single program: an audio worker, and the
-/// functions that share state with it.
-pub type WasmWorkerFactory = std::sync::Arc<
-    dyn Fn() -> (WasmPluginFnMap, Box<dyn WasmSystemPluginAudioWorker>) + Send + Sync,
->;
+/// The state of a plugin that belongs to a single program.
+pub struct WasmPluginInstance {
+    pub fns: WasmPluginFnMap,
+    /// An audio worker that shares state with the functions.
+    pub audioworker: Option<Box<dyn WasmSystemPluginAudioWorker>>,
+}
+
+/// Creates the state of a plugin for the program in a WASM module, which is the argument.
+pub type WasmPluginFactory = std::sync::Arc<dyn Fn(&[u8]) -> WasmPluginInstance + Send + Sync>;
 
 /// A map of plugin function names to their implementations.
 ///
@@ -175,7 +179,7 @@ pub type WasmWorkerFactory = std::sync::Arc<
 pub struct WasmPluginFnMap {
     fns: HashMap<String, WasmPluginFn>,
     handle_fns: HashMap<String, WasmPluginHandleFn>,
-    worker_factories: Vec<WasmWorkerFactory>,
+    factories: Vec<WasmPluginFactory>,
 }
 
 impl WasmPluginFnMap {
@@ -213,26 +217,29 @@ impl WasmPluginFnMap {
             .handle_fns
             .into_iter()
             .for_each(|(name, fun)| self.insert_handle_fn(name, fun));
-        self.worker_factories.extend(other.worker_factories);
+        self.factories.extend(other.factories);
     }
 
     /// Register how to create the state of a plugin for the next program of a hot swap.
-    pub fn add_worker_factory(&mut self, factory: WasmWorkerFactory) {
-        self.worker_factories.push(factory);
+    pub fn add_factory(&mut self, factory: WasmPluginFactory) {
+        self.factories.push(factory);
     }
 
     /// Functions and audio workers for the next program of a hot swap.
     ///
     /// `main` of the next program runs while the current one is still playing, so functions
-    /// that belong to an audio worker must not be shared between the two. Pass the workers to
+    /// with state of a program must not be shared between the two. Pass the workers to
     /// [`WasmEngine::set_audioworkers_for_swap`](engine::WasmEngine::set_audioworkers_for_swap).
-    pub fn for_next_program(&self) -> (Self, Vec<Box<dyn WasmSystemPluginAudioWorker>>) {
-        self.worker_factories.iter().fold(
+    pub fn for_next_program(
+        &self,
+        wasm: &[u8],
+    ) -> (Self, Vec<Box<dyn WasmSystemPluginAudioWorker>>) {
+        self.factories.iter().fold(
             (self.clone(), Vec::new()),
             |(mut fns, mut workers), factory| {
-                let (worker_fns, worker) = factory();
-                fns.extend(worker_fns);
-                workers.push(worker);
+                let instance = factory(wasm);
+                fns.extend(instance.fns);
+                workers.extend(instance.audioworker);
                 (fns, workers)
             },
         )

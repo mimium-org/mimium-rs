@@ -18,6 +18,7 @@ dynamic-plugin-abi = []
 
 mimium-lang = { workspace = true }
 mimium-plugin-macros = { workspace = true }
+bincode = { workspace = true }
 symphonia = { version = "0.5.4", features = ["all-codecs", "aiff"] }
 [dev-dependencies]
 mimium-test = { workspace = true }

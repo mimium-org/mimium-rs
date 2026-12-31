@@ -10,6 +10,7 @@
 // - Closures and higher-order functions -> WASM function references and tables
 // - Memory layout: linear memory for stack and runtime primitive data
 
+use crate::compiler::IoChannelInfo;
 use crate::interner::{Symbol, TypeNodeId};
 use crate::mir::{self, Mir, VPtr};
 use crate::runtime::primitives::WordSize;
@@ -25,13 +26,23 @@ use wasm_encoder::{
 /// Name of the custom section holding the DSP state skeleton (see [`state_tree::codec`]).
 pub const STATE_SKELETON_SECTION: &str = "mimium.dsp_state_skeleton";
 
-/// Read the DSP state skeleton that [`WasmGenerator`] stores in a module's custom section.
+/// Name of the custom section holding the numbers of input and output channels of `dsp`.
+pub const IO_CHANNELS_SECTION: &str = "mimium.dsp_io_channels";
+
+/// Append a custom section to a finished module.
+pub fn append_custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
+    use wasm_encoder::Section;
+    wasm_encoder::CustomSection {
+        name: name.into(),
+        data: data.into(),
+    }
+    .append_to(wasm);
+}
+
+/// Read the custom section with the given name.
 ///
-/// Returns `None` if the module has no such section (no stateful `dsp`, or a module
-/// from an older compiler) or if the bytes are malformed.
-pub fn read_dsp_state_skeleton(
-    wasm: &[u8],
-) -> Option<state_tree::tree::StateTreeSkeleton<crate::mir::StateType>> {
+/// Returns `None` if there is no such section or if the module is malformed.
+pub fn read_custom_section<'a>(wasm: &'a [u8], section_name: &str) -> Option<&'a [u8]> {
     fn leb_u32(b: &[u8], pos: &mut usize) -> Option<u32> {
         let mut result = 0u32;
         for shift in (0..35).step_by(7) {
@@ -58,13 +69,29 @@ pub fn read_dsp_state_skeleton(
             let mut p = 0;
             let name_len = leb_u32(body, &mut p)? as usize;
             let name = body.get(p..p.checked_add(name_len)?)?;
-            if name == STATE_SKELETON_SECTION.as_bytes() {
-                return state_tree::codec::decode(&body[p + name_len..], crate::mir::StateType);
+            if name == section_name.as_bytes() {
+                return Some(&body[p + name_len..]);
             }
         }
         pos = end;
     }
     None
+}
+
+/// Read the DSP state skeleton that [`WasmGenerator`] stores in a module's custom section.
+///
+/// Returns `None` if the module has no such section (no `dsp`, or a module from an older
+/// compiler) or if the bytes are malformed.
+pub fn read_dsp_state_skeleton(
+    wasm: &[u8],
+) -> Option<state_tree::tree::StateTreeSkeleton<crate::mir::StateType>> {
+    let data = read_custom_section(wasm, STATE_SKELETON_SECTION)?;
+    state_tree::codec::decode(data, crate::mir::StateType)
+}
+
+/// Read the channel counts of `dsp` that [`WasmGenerator`] stores in a custom section.
+pub fn read_dsp_io_channels(wasm: &[u8]) -> Option<IoChannelInfo> {
+    bincode::deserialize(read_custom_section(wasm, IO_CHANNELS_SECTION)?).ok()
 }
 
 /// Upper bound of `$arityN` builtin specializations imported for WASM.
@@ -4692,6 +4719,13 @@ impl WasmGenerator {
             module.section(&wasm_encoder::CustomSection {
                 name: std::borrow::Cow::Borrowed(STATE_SKELETON_SECTION),
                 data: std::borrow::Cow::Owned(state_tree::codec::encode(skeleton)),
+            });
+        }
+        if let Some(io_channels) = self.mir.get_dsp_iochannels() {
+            let data = bincode::serialize(&io_channels).expect("two integers can be serialized");
+            module.section(&wasm_encoder::CustomSection {
+                name: IO_CHANNELS_SECTION.into(),
+                data: data.into(),
             });
         }
 

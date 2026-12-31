@@ -2311,6 +2311,7 @@ name = "mimium-guitools"
 version = "4.2.0"
 dependencies = [
  "atomic_float",
+ "bincode",
  "eframe",
  "egui",
  "egui_plot",
@@ -2318,6 +2319,7 @@ dependencies = [
  "mimium-plugin-macros",
  "ringbuf",
  "rosc",
+ "serde",
 ]
 
 [[package]]
@@ -2413,6 +2415,7 @@ dependencies = [
 name = "mimium-symphonia"
 version = "4.2.0"
 dependencies = [
+ "bincode",
  "mimium-audiodriver",
  "mimium-lang",
  "mimium-plugin-macros",

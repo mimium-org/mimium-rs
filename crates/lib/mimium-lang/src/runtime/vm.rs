@@ -475,23 +475,19 @@ impl Machine {
         new_vm.global_vals = self.global_vals.clone();
         new_vm.arrays = self.arrays.clone();
 
-        let patch_plan = state_tree::build_state_storage_patch_plan(
-            self.prog
-                .get_dsp_state_skeleton()
-                .cloned()
-                .expect("dsp function not found"),
-            new_vm
-                .prog
-                .get_dsp_state_skeleton()
-                .cloned()
-                .expect("dsp function not found"),
-        );
-        if let Some(plan) = patch_plan {
-            new_vm.global_states.rawdata =
-                state_tree::apply_state_storage_patch_plan(&self.global_states.rawdata, &plan);
-        } else {
-            log::info!("No state structure change detected. Just copies buffer");
-            new_vm.global_states.rawdata = self.global_states.rawdata.clone();
+        // Without `dsp` in one of the programs, there is no state to take over.
+        let skeletons = self
+            .prog
+            .get_dsp_state_skeleton()
+            .zip(new_vm.prog.get_dsp_state_skeleton());
+        if let Some((old, new)) = skeletons {
+            let plan = state_tree::build_state_storage_patch_plan(old.clone(), new.clone());
+            new_vm.global_states.rawdata = if let Some(plan) = plan {
+                state_tree::apply_state_storage_patch_plan(&self.global_states.rawdata, &plan)
+            } else {
+                log::info!("No state structure change detected. Just copies buffer");
+                self.global_states.rawdata.clone()
+            };
         }
         new_vm.link_functions();
         new_vm.execute_main();

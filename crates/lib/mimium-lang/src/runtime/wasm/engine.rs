@@ -20,6 +20,8 @@ pub struct WasmEngine {
     current_module: Option<WasmModule>,
     /// Specialized typed caller for the `dsp` export; avoids Val/Vec overhead.
     dsp_caller: Option<DspCaller>,
+    /// Channels of `dsp`, if the loaded module contains them.
+    io_channels: Option<IoChannelInfo>,
     /// Audio workers that belong to the program of this engine, while it is not running.
     audioworkers: Option<Vec<Box<dyn super::WasmSystemPluginAudioWorker>>>,
 }
@@ -40,6 +42,7 @@ impl WasmEngine {
             runtime,
             current_module: None,
             dsp_caller: None,
+            io_channels: None,
             audioworkers: None,
         })
     }
@@ -52,6 +55,7 @@ impl WasmEngine {
             runtime,
             current_module: None,
             dsp_caller: None,
+            io_channels: None,
             audioworkers: None,
         })
     }
@@ -69,6 +73,7 @@ impl WasmEngine {
     /// Load a WASM module for execution
     pub fn load_module(&mut self, wasm_bytes: &[u8]) -> Result<(), String> {
         let mut module = self.runtime.load_module(wasm_bytes)?;
+        self.io_channels = crate::compiler::wasmgen::read_dsp_io_channels(wasm_bytes);
         self.dsp_caller = module.make_dsp_caller("dsp");
         self.current_module = Some(module);
         Ok(())
@@ -77,9 +82,15 @@ impl WasmEngine {
     /// Load a precompiled/serialized WASM module for execution.
     pub fn load_precompiled_module(&mut self, serialized_module: &[u8]) -> Result<(), String> {
         let mut module = self.runtime.load_precompiled_module(serialized_module)?;
+        self.io_channels = None;
         self.dsp_caller = module.make_dsp_caller("dsp");
         self.current_module = Some(module);
         Ok(())
+    }
+
+    /// Whether the loaded module exports `dsp`.
+    pub fn has_dsp(&self) -> bool {
+        self.dsp_caller.is_some()
     }
 
     /// Execute the `dsp` export.
@@ -221,8 +232,8 @@ impl WasmDspRuntime {
         Self {
             engine,
             io_channels,
-            output_cache: vec![0.0; ochannels],
-            input_cache: vec![0.0; ichannels],
+            output_cache: Self::channel_buffer(ochannels),
+            input_cache: Self::channel_buffer(ichannels),
             sample_rate: 48000.0,
             current_dsp_skeleton: dsp_skeleton,
             sys_plugin_workers: Vec::new(),
@@ -231,6 +242,15 @@ impl WasmDspRuntime {
             dsp_result_buf: Vec::new(),
             clock: Arc::default(),
         }
+    }
+
+    /// Buffer for one sample of all channels. It has room for a hot swap to more channels,
+    /// so that the audio thread does not allocate.
+    fn channel_buffer(channels: usize) -> Vec<f64> {
+        const RESERVED_CHANNELS: usize = 64;
+        let mut buffer = Vec::with_capacity(channels.max(RESERVED_CHANNELS));
+        buffer.resize(channels, 0.0);
+        buffer
     }
 
     /// Time in samples of the running program, which can be read from any thread.
@@ -300,6 +320,9 @@ impl WasmDspRuntime {
 impl DspRuntime for WasmDspRuntime {
     fn run_dsp(&mut self, time: Time) -> ReturnCode {
         self.clock.store(time.0, Ordering::Relaxed);
+        if !self.engine.has_dsp() {
+            return 0;
+        }
         // Single module access: update current_time and read alloc_ptr together.
         let saved_alloc_ptr = if let Some(module) = self.engine.current_module_mut() {
             module.set_current_time(time.0);
@@ -407,12 +430,23 @@ impl DspRuntime for WasmDspRuntime {
         else {
             return false;
         };
+        if !prepared_engine.has_dsp() {
+            // Keep the current program, and drop the new one on a non-RT thread.
+            if let Some(sender) = &self.retired_engine_sender {
+                let _ = sender.send(*prepared_engine);
+            }
+            return false;
+        }
         // This runs on the audio thread. State can be hundreds of MB (every delay
         // owns its whole buffer), so buffers are moved rather than cloned, at most one
         // copy of the matched state is made, and the buffers that are no longer needed
         // go back to the old engine, which is dropped on a non-RT thread.
         let mut old_engine = std::mem::replace(&mut self.engine, *prepared_engine);
         self.set_sample_rate(self.sample_rate);
+        if let Some(io_channels) = self.engine.io_channels {
+            self.io_channels = Some(io_channels);
+            self.input_cache.resize(io_channels.input as usize, 0.0);
+        }
         if let Some(workers) = self.engine.audioworkers.take() {
             // The old workers refer to closures of the old engine, and are dropped with it.
             old_engine.audioworkers =
