@@ -71,14 +71,15 @@ impl SampleRate {
 pub struct VmDspRuntime {
     pub vm: vm::Machine,
     sys_plugin_workers: Vec<Box<dyn SystemPluginAudioWorker>>,
-    dsp_i: usize,
+    /// Index of `dsp`, or `None` if the program has none and stays silent.
+    dsp_i: Option<usize>,
     /// Cached output buffer – filled after each `run_dsp` call.
     output_cache: Vec<f64>,
 }
 
 impl VmDspRuntime {
     pub fn new(mut vm: vm::Machine, sys_plugins: &mut [DynSystemPlugin]) -> Self {
-        let dsp_i = vm.prog.get_fun_index("dsp").unwrap_or(0);
+        let dsp_i = vm.prog.get_fun_index("dsp");
         if let Some(IoChannelInfo { input, .. }) = vm.prog.iochannels {
             vm.set_stack_range(0, &vec![0u64; input as usize]);
         }
@@ -97,18 +98,21 @@ impl VmDspRuntime {
 
     /// Direct access to the underlying [`FuncProto`] for the DSP function.
     pub fn get_dsp_fn(&self) -> &FuncProto {
-        &self.vm.prog.global_fn_table[self.dsp_i].1
+        &self.vm.prog.global_fn_table[self.dsp_i.unwrap_or(0)].1
     }
 }
 
 impl DspRuntime for VmDspRuntime {
     fn run_dsp(&mut self, time: Time) -> ReturnCode {
+        let Some(dsp_i) = self.dsp_i else {
+            return 0;
+        };
         self.sys_plugin_workers.iter_mut().for_each(
             |plug: &mut Box<dyn SystemPluginAudioWorker>| {
                 let _ = plug.on_sample(time, &mut self.vm);
             },
         );
-        let rc = self.vm.execute_idx(self.dsp_i);
+        let rc = self.vm.execute_idx(dsp_i);
 
         // Cache the output so get_output() can return a slice.
         let ochannels = self.vm.prog.iochannels.map_or(0, |io| io.output as usize);
@@ -135,7 +139,11 @@ impl DspRuntime for VmDspRuntime {
 
     fn try_hot_swap(&mut self, new_program: ProgramPayload) -> bool {
         if let ProgramPayload::VmProgram(prog) = new_program {
-            self.dsp_i = prog.get_fun_index("dsp").unwrap_or(0);
+            let Some(dsp_i) = prog.get_fun_index("dsp") else {
+                // Keep the current program.
+                return false;
+            };
+            self.dsp_i = Some(dsp_i);
             if let Some(IoChannelInfo { input, .. }) = prog.iochannels {
                 self.vm.set_stack_range(0, &vec![0u64; input as usize]);
             }
@@ -266,7 +274,7 @@ impl TryFrom<&mut ExecContext> for RuntimeData {
             .flat_map(|p| p.take_audioworker())
             .collect();
         // We already took workers above, so create VmDspRuntime manually
-        let dsp_i = vm.prog.get_fun_index("dsp").unwrap_or(0);
+        let dsp_i = vm.prog.get_fun_index("dsp");
         let ochannels = vm.prog.iochannels.map_or(0, |io| io.output as usize);
         let mut vm = vm;
         if let Some(IoChannelInfo { input, .. }) = vm.prog.iochannels {

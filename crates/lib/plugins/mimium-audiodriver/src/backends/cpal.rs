@@ -160,12 +160,31 @@ pub fn native_driver(
     ))
 }
 
+/// Copy one frame to another number of channels. Mono is copied to both channels of stereo.
+/// Otherwise extra channels are dropped, and missing ones are silent.
+fn copy_frame<S: Copy, D: Copy + Default>(src: &[S], dst: &mut [D], convert: impl Fn(S) -> D) {
+    if let ([s], [l, r]) = (src, &mut *dst) {
+        *l = convert(*s);
+        *r = convert(*s);
+        return;
+    }
+    let src = src.iter().map(|s| convert(*s));
+    dst.iter_mut()
+        .zip(src.chain(std::iter::repeat(D::default())))
+        .for_each(|(d, s)| *d = s);
+}
+
 //Runtime data, which will be created and immidiately send to audio thread.
 struct NativeAudioData {
     pub vmdata: RuntimeData,
+    /// Channels of the current program.
     iochannels: IoChannelInfo,
+    /// Channels in `buffer`, which the program at startup determines.
+    buffer_ichannels: usize,
     buffer: HeapCons<f64>,
     localbuffer: Vec<f64>,
+    /// Input of the current program for one sample.
+    dsp_input: Vec<f64>,
     count: Arc<AtomicU64>,
     pub swap_channel: mpsc::Receiver<ProgramPayload>,
 }
@@ -184,13 +203,16 @@ impl NativeAudioData {
             input: 0,
             output: 0,
         });
-        let input_len = buffer_size * iochannels.input as usize;
+        let buffer_ichannels = iochannels.input as usize;
+        let input_len = buffer_size * buffer_ichannels;
         let localbuffer: Vec<f64> = vec![0.0f64; input_len];
         Self {
             vmdata,
             iochannels,
+            buffer_ichannels,
             buffer,
             localbuffer,
+            dsp_input: vec![0.0; buffer_ichannels],
             count,
             swap_channel: swap_cons,
         }
@@ -198,9 +220,11 @@ impl NativeAudioData {
     pub fn process(&mut self, dst: &mut [f32], h_ochannels: usize) {
         if let Ok(swap) = self.swap_channel.try_recv() {
             self.vmdata.resume_with_program(swap);
+            self.iochannels = self.vmdata.io_channels().unwrap_or_default();
+            self.dsp_input.resize(self.iochannels.input as usize, 0.0);
         }
 
-        let input_channels = self.iochannels.input as usize;
+        let input_channels = self.buffer_ichannels;
         let frames_per_chunk = if input_channels > 0 {
             (self.localbuffer.len() / input_channels).max(1)
         } else {
@@ -213,7 +237,7 @@ impl NativeAudioData {
 
     fn process_chunk(&mut self, dst: &mut [f32], h_ochannels: usize) {
         let frame_count = dst.len() / h_ochannels;
-        let input_channels = self.iochannels.input as usize;
+        let input_channels = self.buffer_ichannels;
         let required_input_len = frame_count * input_channels;
 
         if required_input_len > 0 {
@@ -224,37 +248,16 @@ impl NativeAudioData {
         }
 
         for (frame_index, o) in dst.chunks_mut(h_ochannels).enumerate() {
-            let input = if input_channels > 0 {
-                let start = frame_index * input_channels;
-                let end = start + input_channels;
-                &self.localbuffer[start..end]
-            } else {
-                &[]
-            };
-            self.vmdata.set_input(input);
+            let start = frame_index * input_channels;
+            let input = &self.localbuffer[start..start + input_channels];
+            copy_frame(input, &mut self.dsp_input, |s| s);
+            self.vmdata.set_input(&self.dsp_input);
             let _rc = self
                 .vmdata
                 .run_dsp(Time(self.count.load(Ordering::Relaxed)));
             let res = self.vmdata.get_output(self.iochannels.output as usize);
             self.count.fetch_add(1, Ordering::Relaxed);
-            o.fill(0.0);
-            match (h_ochannels, self.iochannels.output as usize) {
-                (2, 1) => {
-                    o[0] = res[0] as f32;
-                    o[1] = res[0] as f32;
-                }
-                (hout, dspout) if hout >= dspout => {
-                    for i in 0..dspout {
-                        o[i] = res[i] as f32;
-                    }
-                }
-                (hout, _) => {
-                    for i in 0..hout {
-                        //truncate output up to hardware channels
-                        o[i] = res[i] as f32;
-                    }
-                }
-            }
+            copy_frame(res, o, |s| s as f32);
         }
     }
 }
@@ -294,29 +297,7 @@ impl NativeAudioReceiver {
                 .chunks(h_ichannels)
                 .zip(self.localbuffer.chunks_mut(self.dsp_ichannels))
             {
-                match (h_ichannels, self.dsp_ichannels) {
-                    (i1, i2) if i1 == i2 => {
-                        dsp_channel
-                            .iter_mut()
-                            .zip(input_channel.iter().copied())
-                            .for_each(|(d, s)| *d = s as f64);
-                    }
-                    (2, 1) => {
-                        dsp_channel[0] = input_channel[0] as f64; //copy lch
-                    }
-                    (1, 2) => {
-                        dsp_channel[0] = input_channel[0] as f64;
-                        dsp_channel[1] = input_channel[0] as f64;
-                    }
-                    (_, _) => {
-                        let num_channels_to_copy = input_channel.len().min(dsp_channel.len());
-                        for i in 0..num_channels_to_copy {
-                            dsp_channel[i] = input_channel[i] as f64;
-                        }
-                        // fill the remaining with 0.0
-                        dsp_channel[num_channels_to_copy..].fill(0.0);
-                    }
-                }
+                copy_frame(input_channel, dsp_channel, |s| s as f64);
             }
             let local = &self.localbuffer.as_slice()[..required_size];
 
@@ -662,13 +643,8 @@ impl Driver for NativeDriver {
 
 #[cfg(test)]
 mod channel_tests {
-    use super::{
-        NativeAudioReceiver, select_compatible_configs, select_stream_config, stream_buffer_size,
-        stream_channels,
-    };
+    use super::*;
     use cpal::SupportedBufferSize;
-    use ringbuf::HeapRb;
-    use ringbuf::traits::{Consumer, Split};
 
     #[test]
     fn input_callback_larger_than_requested_buffer() {
@@ -772,5 +748,51 @@ mod channel_tests {
             },
         ];
         assert_eq!(stream_buffer_size(512, disjoint.into_iter()), None);
+    }
+
+    /// Plays 2 frames on a stereo device, replaces the program, and plays 2 more.
+    /// The input of the first program is 0.1, 0.2, ... in every channel.
+    fn play_after_hot_swap(old: &str, new: &str) -> Vec<f32> {
+        let mut ctx = mimium_lang::ExecContext::new([].into_iter(), None, Default::default());
+        ctx.prepare_machine(old).unwrap();
+        let _ = ctx.run_main();
+        let runtime = RuntimeData::try_from(&mut ctx).unwrap();
+        let ichannels = runtime.io_channels().unwrap().input as usize;
+        let (mut input, buffer) = HeapRb::new(64).split();
+        (1..=4).for_each(|frame| {
+            input.push_iter(std::iter::repeat_n(frame as f64 / 10.0, ichannels));
+        });
+        let (sender, receiver) = mpsc::channel();
+        let mut data = NativeAudioData::new(buffer, runtime, Default::default(), 2, receiver);
+        let mut output = vec![0.0; 4];
+        data.process(&mut output, 2);
+        let program = ctx.get_compiler().unwrap().emit_bytecode(new).unwrap();
+        assert!(sender.send(ProgramPayload::VmProgram(program)).is_ok());
+        data.process(&mut output, 2);
+        output
+    }
+
+    #[test]
+    fn hot_swap_changes_channels() {
+        let mono = "fn dsp(){ 3.0 }";
+        let stereo = "fn dsp(){ (1.0, 2.0) }";
+        let mono_input = "fn dsp(x:float){ x }";
+        let stereo_input = "fn dsp(x:(float,float)){ x }";
+        assert_eq!(play_after_hot_swap(mono, stereo), [1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(play_after_hot_swap(stereo, mono), [3.0; 4]);
+        assert_eq!(
+            play_after_hot_swap(mono_input, stereo_input),
+            [0.3, 0.3, 0.4, 0.4]
+        );
+        assert_eq!(
+            play_after_hot_swap(stereo_input, mono_input),
+            [0.3, 0.3, 0.4, 0.4]
+        );
+        assert_eq!(
+            play_after_hot_swap(mono_input, stereo),
+            [1.0, 2.0, 1.0, 2.0]
+        );
+        // The device input is not opened for a program without inputs.
+        assert_eq!(play_after_hot_swap(mono, mono_input), [0.0; 4]);
     }
 }

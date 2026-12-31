@@ -531,6 +531,8 @@ fn wasm_compile_args(file: &Path, plugin_dirs: &[PathBuf]) -> Vec<OsString> {
         .collect()
 }
 
+const NO_DSP_MESSAGE: &str = "The file has no `dsp` function. The previous version keeps playing.";
+
 struct FileRunner {
     pub tx_compiler: mpsc::Sender<CompileRequest>,
     pub rx_compiler: mpsc::Receiver<Result<Response, Errors>>,
@@ -672,7 +674,7 @@ impl FileRunner {
         use mimium_lang::runtime::wasm::engine::{WasmDspRuntime, WasmEngine};
 
         let (plugin_fns, audioworkers) = plugin_fns
-            .map(|fns| fns.for_next_program())
+            .map(|fns| fns.for_next_program(wasm_bytes))
             .map_or((None, None), |(fns, workers)| (Some(fns), Some(workers)));
 
         let mut engine = WasmEngine::new(ext_fns, plugin_fns)
@@ -832,6 +834,10 @@ impl FileRunner {
             }
             Ok(Response::ByteCode(prog)) => {
                 log::info!("compiled successfully.");
+                if prog.dsp_index.is_none() {
+                    log::error!("{NO_DSP_MESSAGE}");
+                    return;
+                }
                 if let Some(tx) = &self.tx_prog {
                     let _ = tx.send(ProgramPayload::VmProgram(prog));
                 }
@@ -882,9 +888,8 @@ impl FileRunner {
                                     let skeleton =
                                         compiler::wasmgen::read_dsp_state_skeleton(&bytes);
                                     if skeleton.is_none() {
-                                        log::warn!(
-                                            "no state skeleton in compiled module; state migration falls back to a raw copy"
-                                        );
+                                        log::error!("{NO_DSP_MESSAGE}");
+                                        return;
                                     }
                                     match self.prepare_hot_swap_wasm_payload(bytes, skeleton, None)
                                     {
@@ -1054,12 +1059,13 @@ pub fn run_file(
 
             // Generate WASM module
             let mut generator = compiler::wasmgen::WasmGenerator::new(Arc::new(mir), &ext_fns);
-            let wasm_bytes = generator.generate().map_err(|e| {
+            let mut wasm_bytes = generator.generate().map_err(|e| {
                 vec![Box::new(mimium_lang::utils::error::SimpleError {
                     message: e,
                     span: Location::default(),
                 }) as Box<dyn ReportableError>]
             })?;
+            ctx.add_plugin_data_to_wasm(&mut wasm_bytes);
 
             if let Some(path) = output {
                 std::fs::write(&path, &wasm_bytes).map_err(|e| {
@@ -1464,9 +1470,16 @@ fn dsp(){
         assert!(args.mode.emit_wasm);
     }
 
-    /// Output of a program that is swapped in while the same program plays at `SWAP_TIME`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn play_after_wasm_hot_swap(src: &str) -> Vec<f64> {
+    const SWAP_TIME: u64 = 100;
+
+    /// Plays `old` until `SWAP_TIME`, and replaces it with `new` like the file watcher does.
+    /// Returns the runtime and whether the program was replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wasm_hot_swap(
+        old: &str,
+        new: &str,
+    ) -> (mimium_lang::runtime::wasm::engine::WasmDspRuntime, bool) {
         use super::FileRunner;
         use mimium_lang::{
             compiler::wasmgen::read_dsp_state_skeleton,
@@ -1477,52 +1490,160 @@ fn dsp(){
         };
         use std::sync::atomic::Ordering;
 
-        const SWAP_TIME: u64 = 100;
-        const PLAY_LEN: u64 = 4;
-
-        let mut ctx = get_default_context(None, false, true, &[], Config::default()).unwrap();
-        ctx.prepare_compiler();
-        let output = ctx.get_compiler().unwrap().emit_wasm(src);
-        let output = output.unwrap_or_else(|_| panic!("compile failed:\n{src}"));
+        let compile = |src: &str| {
+            let mut ctx = get_default_context(None, false, true, &[], Config::default()).unwrap();
+            ctx.prepare_compiler();
+            let output = ctx.get_compiler().unwrap().emit_wasm(src);
+            let output = output.unwrap_or_else(|_| panic!("compile failed:\n{src}"));
+            (ctx, output)
+        };
+        let (mut ctx, output) = compile(old);
         let plugin_fns = ctx.freeze_wasm_plugin_fns();
         let workers = ctx.generate_wasm_audioworkers();
         let mut engine = WasmEngine::new(&output.ext_fns, plugin_fns.clone()).unwrap();
         engine.load_module(&output.bytes).unwrap();
-        let skeleton = read_dsp_state_skeleton(&output.bytes);
-        let mut runtime = WasmDspRuntime::new(engine, output.io_channels, skeleton.clone());
+        let old_skeleton = read_dsp_state_skeleton(&output.bytes);
+        let mut runtime = WasmDspRuntime::new(engine, output.io_channels, old_skeleton.clone());
         runtime.set_wasm_audioworkers(workers);
         runtime.run_main().unwrap();
         (0..SWAP_TIME).for_each(|t| {
             runtime.run_dsp(Time(t));
         });
 
+        // The file watcher compiles in another process, so the plugins are other instances.
+        let (ctx, output) = compile(new);
+        let mut bytes = output.bytes;
+        ctx.add_plugin_data_to_wasm(&mut bytes);
         let prepared = FileRunner::try_prewarm_wasm_global_state(
-            &output.bytes,
+            &bytes,
             &output.ext_fns,
             plugin_fns.as_ref(),
             runtime.clock().load(Ordering::Relaxed),
         )
         .unwrap();
+        let skeleton = read_dsp_state_skeleton(&bytes);
         let state_patch_plan = FileRunner::build_required_state_patch_plan(
-            skeleton.clone(),
+            old_skeleton,
             skeleton.as_ref(),
             prepared.prewarmed_global_state.len(),
         );
         // The running program goes on until the new one is swapped in.
         runtime.run_dsp(Time(SWAP_TIME));
-        assert!(runtime.try_hot_swap(ProgramPayload::WasmModule {
-            bytes: output.bytes,
+        let is_swapped = runtime.try_hot_swap(ProgramPayload::WasmModule {
+            bytes,
             prepared_engine: prepared.prepared_engine,
             dsp_state_skeleton: skeleton,
             state_patch_plan,
             prewarmed_global_state: prepared.prewarmed_global_state,
-        }));
-        (SWAP_TIME + 1..=SWAP_TIME + PLAY_LEN)
+        });
+        (runtime, is_swapped)
+    }
+
+    /// The first sample after the swap, for all channels.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn first_sample_after_wasm_hot_swap(old: &str, new: &str) -> Vec<f64> {
+        use mimium_lang::runtime::{DspRuntime, Time};
+        let (mut runtime, is_swapped) = wasm_hot_swap(old, new);
+        assert!(is_swapped);
+        runtime.set_input(&[0.5; 2]);
+        assert_eq!(runtime.run_dsp(Time(SWAP_TIME + 1)), 0);
+        let channels = runtime.io_channels().unwrap().output as usize;
+        runtime.get_output(channels).to_vec()
+    }
+
+    /// Samples after a program that schedules tasks is replaced by itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_after_wasm_hot_swap(src: &str) -> Vec<f64> {
+        use mimium_lang::runtime::{DspRuntime, Time};
+        let (mut runtime, is_swapped) = wasm_hot_swap(src, src);
+        assert!(is_swapped);
+        (SWAP_TIME + 1..=SWAP_TIME + 4)
             .map(|t| {
                 assert_eq!(runtime.run_dsp(Time(t)), 0);
                 runtime.get_output(1)[0]
             })
             .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_hot_swap_changes_channels() {
+        let mono = "fn dsp(){ 3.0 }";
+        let stereo = "fn dsp(){ (1.0, 2.0) }";
+        let with_input = "fn dsp(x:float){ x }";
+        assert_eq!(first_sample_after_wasm_hot_swap(mono, stereo), [1.0, 2.0]);
+        assert_eq!(first_sample_after_wasm_hot_swap(stereo, mono), [3.0]);
+        assert_eq!(first_sample_after_wasm_hot_swap(mono, with_input), [0.5]);
+        assert_eq!(first_sample_after_wasm_hot_swap(with_input, mono), [3.0]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_hot_swap_without_dsp_keeps_playing() {
+        use mimium_lang::runtime::{DspRuntime, Time};
+        let (mut runtime, is_swapped) = wasm_hot_swap("fn dsp(){ 3.0 }", "let x = 1.0");
+        assert!(!is_swapped);
+        assert_eq!(runtime.run_dsp(Time(SWAP_TIME + 1)), 0);
+        assert_eq!(runtime.get_output(1), [3.0]);
+        // A file can also get its `dsp` later.
+        assert_eq!(
+            first_sample_after_wasm_hot_swap("let x = 1.0", "fn dsp(){ 3.0 }"),
+            [3.0]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_hot_swap_adds_and_reorders_sliders() {
+        let a = r#"fn dsp(){ Control!("a", 1.0) }"#;
+        let ab = r#"fn dsp(){ (Control!("a", 1.0), Control!("b", 2.0)) }"#;
+        let ba = r#"fn dsp(){ (Control!("b", 2.0), Control!("a", 1.0)) }"#;
+        assert_eq!(first_sample_after_wasm_hot_swap(a, ab), [1.0, 2.0]);
+        assert_eq!(first_sample_after_wasm_hot_swap(a, ba), [2.0, 1.0]);
+        assert_eq!(
+            first_sample_after_wasm_hot_swap("fn dsp(){ 0.0 }", a),
+            [1.0]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_hot_swap_adds_and_reorders_samples() {
+        // A mono 16 bit WAV file with a constant value.
+        let write_wav = |name: &str, value: i16| {
+            let data = [value.to_le_bytes(); 4000].concat();
+            let u32s = |v: usize| (v as u32).to_le_bytes();
+            let wav = [
+                b"RIFF",
+                &u32s(36 + data.len())[..],
+                b"WAVEfmt ",
+                &u32s(16),
+                &[1, 0, 1, 0],
+                &u32s(48000),
+                &u32s(96000),
+                &[2, 0, 16, 0],
+                b"data",
+                &u32s(data.len()),
+                &data,
+            ]
+            .concat();
+            let path = std::env::temp_dir().join(format!("{}-{name}.wav", std::process::id()));
+            std::fs::write(&path, wav).unwrap();
+            path
+        };
+        let paths = [write_wav("a", 1 << 14), write_wav("b", 1 << 13)];
+        let [a, b] = paths
+            .each_ref()
+            .map(|path| format!("Sampler_mono!({path:?}).player(1000.0)"));
+        let only_a = format!("fn dsp(){{ {a} }}");
+        let both = format!("fn dsp(){{ ({b}, {a}) }}");
+        let after_a = first_sample_after_wasm_hot_swap(&only_a, &both);
+        let after_none = first_sample_after_wasm_hot_swap("fn dsp(){ 0.0 }", &only_a);
+        paths
+            .iter()
+            .for_each(|path| std::fs::remove_file(path).unwrap());
+        assert_eq!(after_a, [0.25, 0.5]);
+        assert_eq!(after_none, [0.5]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

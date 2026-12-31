@@ -132,6 +132,17 @@ impl ExecContext {
         }
     }
 
+    /// Store what the system plugins know about the program compiled last in its module.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_plugin_data_to_wasm(&self, wasm: &mut Vec<u8>) {
+        self.sys_plugins
+            .iter()
+            .filter_map(|p| p.wasm_program_data())
+            .for_each(|(name, data)| {
+                compiler::wasmgen::append_custom_section(wasm, name, &data);
+            });
+    }
+
     /// Collect WASM audio workers from all system plugins.
     ///
     /// Each plugin's `generate_wasm_audioworker()` returns an optional

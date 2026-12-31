@@ -35,6 +35,13 @@ impl FloatParameter {
         self.range.start().store(min, Ordering::Relaxed);
         self.range.end().store(max, Ordering::Relaxed);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn range(&self) -> (f64, f64) {
+        (
+            self.range.start().load(Ordering::Relaxed),
+            self.range.end().load(Ordering::Relaxed),
+        )
+    }
     pub(crate) fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -93,6 +100,31 @@ impl PlotApp {
         self.sliders.push(p.clone());
         (p, self.sliders.len() - 1)
     }
+    /// The slider with the given name, which is created if there is none.
+    pub(crate) fn get_or_add_slider(
+        &mut self,
+        name: &str,
+        init: f64,
+        min: f64,
+        max: f64,
+    ) -> Arc<FloatParameter> {
+        match self.sliders.iter().find(|slider| slider.name() == name) {
+            Some(slider) => {
+                slider.set_range(min, max);
+                slider.clone()
+            }
+            None => self.add_slider(name, init, min, max).0,
+        }
+    }
+
+    /// Plot values of a program that may be swapped in, after those of the current program.
+    pub(crate) fn add_next_plot(&mut self, label: &str, buf: HeapCons<f64>) {
+        match self.plot.iter_mut().find(|plot| plot.label() == label) {
+            Some(plot) => plot.add_next_buf(buf),
+            None => self.add_plot(label, buf),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.plot.is_empty()
     }

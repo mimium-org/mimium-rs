@@ -457,6 +457,52 @@ fn slider_value_record_macro() {
     assert_eq!(res, ans);
 }
 
+/// Plays one sample of `old`, replaces it with `new`, and plays another sample.
+/// Returns whether the program was replaced, and the last sample.
+fn play_after_vm_hot_swap(old: &str, new: &str) -> (bool, Vec<f64>) {
+    let mut driver = mimium_audiodriver::backends::local_buffer::LocalBufferDriver::new(1);
+    let audiodriverplug: Box<dyn mimium_lang::plugin::Plugin> = Box::new(driver.get_as_plugin());
+    let mut ctx = mimium_lang::ExecContext::new(
+        [audiodriverplug].into_iter(),
+        None,
+        mimium_lang::Config::default(),
+    );
+    ctx.prepare_machine(old).unwrap();
+    let _ = ctx.run_main();
+    let runtime = RuntimeData::try_from(&mut ctx).unwrap();
+    // Not `init`, which refuses programs without `dsp`.
+    driver.vmdata = Some(runtime);
+    driver.play();
+    let program = ctx.get_compiler().unwrap().emit_bytecode(new).unwrap();
+    let payload = mimium_lang::runtime::ProgramPayload::VmProgram(program);
+    let is_swapped = driver.vmdata.as_mut().unwrap().resume_with_program(payload);
+    driver.play();
+    (is_swapped, driver.get_generated_samples().to_vec())
+}
+
+#[test]
+fn vm_hot_swap_without_dsp_keeps_playing() {
+    let program = "fn dsp(){ self + 1.0 }";
+    assert_eq!(play_after_vm_hot_swap(program, ""), (false, vec![2.0]));
+    assert_eq!(
+        play_after_vm_hot_swap(program, "let x = 1.0"),
+        (false, vec![2.0])
+    );
+    // A file can also get its `dsp` later.
+    assert_eq!(
+        play_after_vm_hot_swap("let x = 1.0", program),
+        (true, vec![1.0])
+    );
+}
+
+#[test]
+fn vm_hot_swap_changes_channels() {
+    let mono = "fn dsp(){ 3.0 }";
+    let stereo = "fn dsp(){ (1.0, 2.0) }";
+    assert_eq!(play_after_vm_hot_swap(mono, stereo), (true, vec![1.0, 2.0]));
+    assert_eq!(play_after_vm_hot_swap(stereo, mono), (true, vec![3.0]));
+}
+
 /// When a file is reloaded, macros run on the compiler thread while the audio thread plays.
 #[test]
 fn slider_and_probe_during_recompilation() {

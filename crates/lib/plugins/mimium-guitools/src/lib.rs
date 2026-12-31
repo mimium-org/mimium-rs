@@ -29,6 +29,8 @@ use crate::plot_window::FloatParameter;
 pub(crate) mod osc;
 pub(crate) mod plot_ui;
 pub mod plot_window;
+#[cfg(not(target_arch = "wasm32"))]
+mod wasm_program;
 
 /// Generate `probe_intercept_arityN` methods (with `#[mimium_plugin_fn]`)
 /// and a dispatch helper for `GuiToolPlugin`.
@@ -798,13 +800,24 @@ impl SystemPlugin for GuiToolPlugin {
             return Some(cached.clone());
         }
 
-        if self.slider_instances.is_empty() && self.probe_instances.is_empty() {
-            return None;
-        }
-
-        let map = self.freeze().into_wasm_plugin_fn_map();
+        // Also needed without sliders and probes, because the next program can have some.
+        let mut map = self.freeze().into_wasm_plugin_fn_map();
+        let window = self.window.clone();
+        map.add_factory(Arc::new(move |wasm| {
+            mimium_lang::runtime::wasm::WasmPluginInstance {
+                fns: wasm_program::GuiProgram::read_from(wasm)
+                    .connect(&window)
+                    .into_wasm_plugin_fn_map(),
+                audioworker: None,
+            }
+        }));
         self.wasm_plugin_fns = Some(map.clone());
         Some(map)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wasm_program_data(&self) -> Option<(&'static str, Vec<u8>)> {
+        wasm_program::GuiProgram::new(self).to_section()
     }
 
     fn gen_interfaces(&self) -> Vec<SysPluginSignature> {

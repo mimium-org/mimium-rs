@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
 use mimium_lang::ast::{Expr, Literal, RecordField};
 use mimium_lang::interner::{ToSymbol, TypeNodeId};
@@ -291,18 +293,18 @@ impl SamplerPlugin {
     }
 }
 
-impl SystemPlugin for SamplerPlugin {
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
+#[cfg(not(target_arch = "wasm32"))]
+impl SamplerPlugin {
+    /// Custom section with the paths of the samples that the indices in a program refer to.
+    const WASM_SECTION: &'static str = "mimium.plugin.sampler";
+
+    fn read_sample_paths(wasm: &[u8]) -> Vec<String> {
+        mimium_lang::compiler::wasmgen::read_custom_section(wasm, Self::WASM_SECTION)
+            .and_then(|data| bincode::deserialize(data).ok())
+            .unwrap_or_default()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn freeze_for_wasm(&mut self) -> Option<mimium_lang::runtime::wasm::WasmPluginFnMap> {
-        if self.sample_buffers.is_empty() {
-            return None;
-        }
-
-        let sample_buffers = Arc::new(self.sample_buffers.clone());
+    fn wasm_fns(sample_buffers: Vec<Arc<Vec<f64>>>) -> mimium_lang::runtime::wasm::WasmPluginFnMap {
         let mut map = mimium_lang::runtime::wasm::WasmPluginFnMap::new();
         map.insert(
             Self::GET_SAMPLER.to_string(),
@@ -324,7 +326,61 @@ impl SystemPlugin for SamplerPlugin {
                 }
             }),
         );
+        map
+    }
+}
+
+impl SystemPlugin for SamplerPlugin {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn freeze_for_wasm(&mut self) -> Option<mimium_lang::runtime::wasm::WasmPluginFnMap> {
+        // Also needed without samples, because the next program can have some.
+        let mut map = Self::wasm_fns(self.sample_buffers.clone());
+        let cache = self
+            .sample_namemap
+            .iter()
+            .map(|(path, idx)| (path.clone(), self.sample_buffers[*idx].clone()))
+            .collect::<HashMap<_, _>>();
+        let cache = Mutex::new(cache);
+        map.add_factory(Arc::new(move |wasm| {
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let samples = Self::read_sample_paths(wasm)
+                .into_iter()
+                .map(|path| {
+                    cache
+                        .entry(path)
+                        .or_insert_with_key(|path| {
+                            let samples = load_wavfile_to_vec(path).unwrap_or_else(|e| {
+                                mimium_lang::log::error!("Failed to load audio file '{path}': {e}");
+                                Vec::new()
+                            });
+                            Arc::new(samples)
+                        })
+                        .clone()
+                })
+                .collect();
+            mimium_lang::runtime::wasm::WasmPluginInstance {
+                fns: Self::wasm_fns(samples),
+                audioworker: None,
+            }
+        }));
         Some(map)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wasm_program_data(&self) -> Option<(&'static str, Vec<u8>)> {
+        if self.sample_namemap.is_empty() {
+            return None;
+        }
+        let mut paths = self.sample_namemap.iter().collect::<Vec<_>>();
+        paths.sort_by_key(|(_, idx)| **idx);
+        let paths = paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+        bincode::serialize(&paths)
+            .ok()
+            .map(|data| (Self::WASM_SECTION, data))
     }
 
     fn gen_interfaces(&self) -> Vec<SysPluginSignature> {

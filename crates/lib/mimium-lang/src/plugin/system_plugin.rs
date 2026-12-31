@@ -165,6 +165,17 @@ pub trait SystemPlugin {
         None
     }
 
+    /// Data about the program compiled last, as the name and contents of a custom section.
+    ///
+    /// On the WASM backend, a program that is reloaded is compiled in another process, whose
+    /// macros cannot change the plugin that is playing. The data is stored in the module, where
+    /// the factory registered with
+    /// [`add_factory`](crate::runtime::wasm::WasmPluginFnMap::add_factory) can read it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wasm_program_data(&self) -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+
     /// Produce a per-sample audio worker for the WASM backend.
     ///
     /// This is the WASM analogue of [`generate_audioworker`].  The returned
@@ -174,7 +185,7 @@ pub trait SystemPlugin {
     ///
     /// A hot swap replaces the workers of all plugins, so [`freeze_for_wasm`](Self::freeze_for_wasm)
     /// also has to register how to create the next one, with
-    /// [`add_worker_factory`](crate::runtime::wasm::WasmPluginFnMap::add_worker_factory).
+    /// [`add_factory`](crate::runtime::wasm::WasmPluginFnMap::add_factory).
     #[cfg(not(target_arch = "wasm32"))]
     fn generate_wasm_audioworker(
         &mut self,
@@ -217,6 +228,12 @@ impl DynSystemPlugin {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn freeze_for_wasm(&mut self) -> Option<crate::runtime::wasm::WasmPluginFnMap> {
         self.inner.borrow_mut().freeze_for_wasm()
+    }
+
+    /// Delegate to the inner plugin's `wasm_program_data()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wasm_program_data(&self) -> Option<(&'static str, Vec<u8>)> {
+        self.inner.borrow().wasm_program_data()
     }
 
     /// Delegate to the inner plugin's `generate_wasm_audioworker()`.
