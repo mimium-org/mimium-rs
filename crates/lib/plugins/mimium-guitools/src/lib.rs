@@ -1,4 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 use egui::ahash::HashMap;
 use mimium_lang::{
@@ -9,6 +13,7 @@ use mimium_lang::{
     log, numeric,
     pattern::TypedId,
     plugin::{SysPluginSignature, SystemPlugin, SystemPluginFnType, SystemPluginMacroType},
+    runtime::vm::{Machine, ReturnCode},
     string_t,
     types::{Type, TypeSchemeId},
 };
@@ -159,7 +164,51 @@ impl GuiAudioHandle {
     );
 }
 
+/// A slider or probe that a macro created, on its way to the audio side.
+enum GuiUpdate {
+    Slider(Arc<FloatParameter>),
+    Probe(HeapProd<f64>),
+    /// The first index of a probe group and the indices of all its channels.
+    ProbeGroup(usize, Vec<usize>),
+}
+
+/// Sends updates from the macros to the audio side.
+struct UpdateSender {
+    channel: mpsc::Sender<GuiUpdate>,
+    /// Number of updates sent, so that the audio side can check for new ones cheaply.
+    sent: Arc<AtomicUsize>,
+}
+
+impl UpdateSender {
+    fn send(&self, update: GuiUpdate) {
+        if self.channel.send(update).is_ok() {
+            self.sent.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+struct UpdateReceiver {
+    channel: mpsc::Receiver<GuiUpdate>,
+    sent: Arc<AtomicUsize>,
+    received: usize,
+}
+
+/// Which side of the plugin an instance is, see [`SystemPlugin::split_audio_side`].
+enum Side {
+    /// The only instance, which has both macros and runtime functions.
+    Whole,
+    /// Has the macros and the GUI. The native VM uses the audio side only after `on_init`.
+    /// The WASM backend never uses it, but freezes this side into a [`GuiAudioHandle`].
+    Macro {
+        updates: UpdateSender,
+        is_audio_side_used: bool,
+    },
+    /// Has the runtime functions of the native VM.
+    Audio(UpdateReceiver),
+}
+
 pub struct GuiToolPlugin {
+    side: Side,
     window: Arc<Mutex<PlotApp>>,
     slider_instances: Vec<Arc<FloatParameter>>,
     slider_namemap: HashMap<String, usize>,
@@ -175,6 +224,7 @@ pub struct GuiToolPlugin {
 impl Default for GuiToolPlugin {
     fn default() -> Self {
         Self {
+            side: Side::Whole,
             window: Arc::new(Mutex::new(PlotApp::default())),
             slider_instances: Vec::new(),
             slider_namemap: HashMap::default(),
@@ -193,6 +243,78 @@ impl GuiToolPlugin {
         Self {
             enable_mainloop: false,
             ..Self::default()
+        }
+    }
+
+    /// Sender to the audio side, if that is in use.
+    fn audio_side(&self) -> Option<&UpdateSender> {
+        match &self.side {
+            Side::Macro {
+                updates,
+                is_audio_side_used: true,
+            } => Some(updates),
+            _ => None,
+        }
+    }
+
+    fn register_slider(&mut self, parameter: Arc<FloatParameter>) {
+        if let Some(updates) = self.audio_side() {
+            updates.send(GuiUpdate::Slider(parameter.clone()));
+        }
+        self.slider_instances.push(parameter);
+    }
+
+    fn register_probe(&mut self, probe: HeapProd<f64>) {
+        match self.audio_side() {
+            Some(updates) => updates.send(GuiUpdate::Probe(probe)),
+            None => self.probe_instances.push(probe),
+        }
+    }
+
+    fn register_probe_group(&mut self, base: usize, indices: Vec<usize>) {
+        if let Some(updates) = self.audio_side() {
+            updates.send(GuiUpdate::ProbeGroup(base, indices.clone()));
+        }
+        self.probe_groups.insert(base, indices);
+    }
+
+    /// Hand over everything that was created so far, and from now on every update.
+    fn start_audio_side(&mut self) {
+        let Side::Macro {
+            updates,
+            is_audio_side_used: is_used @ false,
+        } = &mut self.side
+        else {
+            return;
+        };
+        *is_used = true;
+        let sliders = self.slider_instances.iter().cloned();
+        let probes = self.probe_instances.drain(..);
+        let groups = self.probe_groups.iter();
+        sliders
+            .map(GuiUpdate::Slider)
+            .chain(probes.map(GuiUpdate::Probe))
+            .chain(groups.map(|(base, indices)| GuiUpdate::ProbeGroup(*base, indices.clone())))
+            .for_each(|update| updates.send(update));
+    }
+
+    /// Take over the sliders and probes that macros created since the last call.
+    fn receive_updates(&mut self) {
+        let Side::Audio(updates) = &mut self.side else {
+            return;
+        };
+        if updates.sent.load(Ordering::Acquire) == updates.received {
+            return;
+        }
+        while let Ok(update) = updates.channel.try_recv() {
+            updates.received += 1;
+            match update {
+                GuiUpdate::Slider(parameter) => self.slider_instances.push(parameter),
+                GuiUpdate::Probe(probe) => self.probe_instances.push(probe),
+                GuiUpdate::ProbeGroup(base, indices) => {
+                    self.probe_groups.insert(base, indices);
+                }
+            }
         }
     }
 
@@ -230,7 +352,7 @@ impl GuiToolPlugin {
             .map(|label| self.ensure_probe_id(label).unwrap_or(0))
             .collect::<Vec<_>>();
         let base = indices.first().copied().unwrap_or(0);
-        self.probe_groups.insert(base, indices);
+        self.register_probe_group(base, indices);
         base
     }
 
@@ -247,7 +369,7 @@ impl GuiToolPlugin {
             }
         }
         let base = group.first().copied().unwrap_or(0);
-        self.probe_groups.insert(base, group);
+        self.register_probe_group(base, group);
         base
     }
 
@@ -272,6 +394,7 @@ impl GuiToolPlugin {
     }
 
     fn probe_intercept_multi(&mut self, probe_idx: f64, values: &[f64]) -> f64 {
+        self.receive_updates();
         let base_idx = probe_idx as usize;
         values
             .iter()
@@ -292,8 +415,10 @@ impl GuiToolPlugin {
 
         let (prod, cons) = HeapRb::<f64>::new(4096).split();
         window.add_plot(name, cons);
-        let idx = self.probe_instances.len();
-        self.probe_instances.push(prod);
+        drop(window);
+        // Not the length of `probe_instances`, because probes move to the audio side.
+        let idx = self.probe_namemap.len();
+        self.register_probe(prod);
         self.probe_namemap.insert(name.to_string(), idx);
         log::debug!("Created Probe '{name}' with index {idx}");
         Some(idx)
@@ -311,7 +436,8 @@ impl GuiToolPlugin {
                 return Value::Number(init);
             };
             let (parameter, idx) = window.add_slider(name, init, min, max);
-            self.slider_instances.push(parameter);
+            drop(window);
+            self.register_slider(parameter);
             self.slider_namemap.insert(name.to_string(), idx);
             idx
         };
@@ -530,6 +656,7 @@ impl GuiToolPlugin {
 
     #[mimium_plugin_fn]
     pub fn get_slider(&mut self, slider_idx: f64) -> f64 {
+        self.receive_updates();
         let idx = slider_idx as usize;
         self.slider_instances
             .get(idx)
@@ -591,6 +718,31 @@ impl GuiToolPlugin {
 impl SystemPlugin for GuiToolPlugin {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn split_audio_side(&mut self) -> Option<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let sent = Arc::new(AtomicUsize::new(0));
+        self.side = Side::Macro {
+            updates: UpdateSender {
+                channel: sender,
+                sent: sent.clone(),
+            },
+            is_audio_side_used: false,
+        };
+        Some(Self {
+            side: Side::Audio(UpdateReceiver {
+                channel: receiver,
+                sent,
+                received: 0,
+            }),
+            ..Self::headless()
+        })
+    }
+
+    fn on_init(&mut self, _machine: &mut Machine) -> ReturnCode {
+        self.start_audio_side();
+        0
     }
 
     fn try_get_main_loop(&mut self) -> Option<Box<dyn FnOnce()>> {
@@ -697,9 +849,8 @@ impl SystemPlugin for GuiToolPlugin {
         );
 
         // Runtime functions (Stage 1) — accessed on the audio thread.
-        // When registered here, they share the same plugin instance as the
-        // macros above (via DynSystemPlugin's RefCell), ensuring the
-        // slider/probe data populated by macros is visible to these functions.
+        // They are called on the instance made by `split_audio_side`, which receives the
+        // sliders and probes that the macros above create.
         let get_sliderf: SystemPluginFnType<Self> = Self::get_slider;
         let get_slider = SysPluginSignature::new(
             Self::GET_SLIDER,

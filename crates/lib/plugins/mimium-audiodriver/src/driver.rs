@@ -139,6 +139,9 @@ impl DspRuntime for VmDspRuntime {
             if let Some(IoChannelInfo { input, .. }) = prog.iochannels {
                 self.vm.set_stack_range(0, &vec![0u64; input as usize]);
             }
+            self.sys_plugin_workers
+                .iter_mut()
+                .for_each(|worker| worker.on_program_replaced());
             self.vm = self.vm.new_resume(prog);
 
             let ochannels = self.vm.prog.iochannels.map_or(0, |io| io.output as usize);

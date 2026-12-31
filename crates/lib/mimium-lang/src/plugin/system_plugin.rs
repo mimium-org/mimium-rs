@@ -122,6 +122,21 @@ pub trait SystemPlugin {
     }
 
     fn gen_interfaces(&self) -> Vec<SysPluginSignature>;
+
+    /// Split off the part of the plugin that runtime functions use on the native VM.
+    ///
+    /// Called once, when the plugin is added to a context. Macros run on the compiler thread
+    /// while the audio thread calls runtime functions, so a plugin that has both must not use
+    /// one instance for them. When this returns an instance, runtime functions are called only
+    /// on it, and everything else is called on `self`. The two have to communicate with
+    /// channels or atomics.
+    fn split_audio_side(&mut self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     fn try_get_main_loop(&mut self) -> Option<Box<dyn FnOnce()>> {
         None
     }
@@ -168,6 +183,10 @@ pub trait SystemPluginAudioWorker {
     fn on_sample(&mut self, _time: Time, _machine: &mut Machine) -> ReturnCode {
         0
     }
+    /// Called on a hot swap, before `main` of the new program runs.
+    ///
+    /// Closures of the old program are not valid after this call.
+    fn on_program_replaced(&mut self) {}
     fn gen_interfaces(&self) -> Vec<SysPluginSignature>;
 }
 
@@ -243,7 +262,11 @@ where
         let mut audioworker = plugin.generate_audioworker();
 
         let ifs = plugin.gen_interfaces();
+        let audio_side = plugin
+            .split_audio_side()
+            .map(|audio_side| Rc::new(RefCell::new(audio_side)) as Rc<RefCell<dyn SystemPlugin>>);
         let inner: Rc<RefCell<dyn SystemPlugin>> = Rc::new(RefCell::new(plugin));
+        let audio_side = audio_side.unwrap_or_else(|| inner.clone());
         let macroinfos = ifs
             .iter()
             .filter(|&SysPluginSignature { stage, .. }| matches!(stage, EvalStage::Stage(0)))
@@ -280,7 +303,7 @@ where
             )
             .filter(|SysPluginSignature { stage, .. }| matches!(stage, EvalStage::Stage(1)))
             .map(|SysPluginSignature { name, fun, ty, .. }| {
-                let inner = inner.clone();
+                let inner = audio_side.clone();
                 let fun = fun
                     .clone()
                     .downcast::<SystemPluginFnType<T>>()

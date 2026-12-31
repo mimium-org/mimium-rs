@@ -69,6 +69,9 @@ pub struct SchedulerAudioWorker {
     cur_time: Time,
     tasks: BinaryHeap<Reverse<Task>>,
     receiver: mpsc::Receiver<Task>,
+    /// True from a hot swap until the next sample. `main` of the new program can schedule
+    /// tasks at absolute times that have already passed. They run at the next sample.
+    accepts_past: bool,
 }
 
 impl SchedulerAudioWorker {
@@ -90,7 +93,7 @@ impl SchedulerAudioWorker {
 impl SystemPluginAudioWorker for SchedulerAudioWorker {
     fn on_sample(&mut self, time: Time, machine: &mut Machine) -> ReturnCode {
         while let Ok(task) = self.receiver.try_recv() {
-            if task.when <= self.cur_time {
+            if !self.accepts_past && task.when <= self.cur_time {
                 panic!(
                     "Scheduled time {:?} must be in the future (current time: {:?})",
                     task.when, self.cur_time
@@ -98,6 +101,7 @@ impl SystemPluginAudioWorker for SchedulerAudioWorker {
             }
             self.tasks.push(Reverse(task));
         }
+        self.accepts_past = false;
         self.set_cur_time(time);
 
         // Execute ready tasks through the RuntimeHandle abstraction.
@@ -106,6 +110,12 @@ impl SystemPluginAudioWorker for SchedulerAudioWorker {
             handle.execute_closure(closure);
         }
         0
+    }
+
+    fn on_program_replaced(&mut self) {
+        self.tasks.clear();
+        while self.receiver.try_recv().is_ok() {}
+        self.accepts_past = true;
     }
 
     fn gen_interfaces(&self) -> Vec<mimium_lang::plugin::SysPluginSignature> {
@@ -121,6 +131,7 @@ impl Default for SimpleScheduler {
                 cur_time: Time(0),
                 tasks: BinaryHeap::new(),
                 receiver,
+                accepts_past: false,
             }),
             #[cfg(not(target_arch = "wasm32"))]
             wasm_handle: None,
