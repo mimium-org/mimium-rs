@@ -26,8 +26,16 @@ impl PlotUi {
         &self.label
     }
 
+    #[cfg(test)]
+    pub(crate) fn next_buf_count(&self) -> usize {
+        self.next_bufs.len()
+    }
+
     /// Continue with values from another buffer as soon as that gets any.
     pub(crate) fn add_next_buf(&mut self, buf: HeapCons<f64>) {
+        // Drop the buffers of programs that are gone and never sent anything.
+        self.next_bufs
+            .retain(|buf| buf.write_is_held() || !buf.is_empty());
         self.next_bufs.push(buf);
     }
 

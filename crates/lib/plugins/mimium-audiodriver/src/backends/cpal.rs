@@ -206,13 +206,16 @@ impl NativeAudioData {
         let buffer_ichannels = iochannels.input as usize;
         let input_len = buffer_size * buffer_ichannels;
         let localbuffer: Vec<f64> = vec![0.0f64; input_len];
+        // Room for a hot swap to more channels, so that the audio thread does not allocate.
+        let mut dsp_input = Vec::with_capacity(buffer_ichannels.max(64));
+        dsp_input.resize(buffer_ichannels, 0.0);
         Self {
             vmdata,
             iochannels,
             buffer_ichannels,
             buffer,
             localbuffer,
-            dsp_input: vec![0.0; buffer_ichannels],
+            dsp_input,
             count,
             swap_channel: swap_cons,
         }

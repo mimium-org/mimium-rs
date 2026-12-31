@@ -8,7 +8,7 @@
 - WASM: `now` in the global scope is the current time after a reload. It was 0.
 - VM: `Control!`, `Probe!` and the other GUI macros no longer crash when a file is reloaded while it plays.
 - Reloading a file without a `dsp` function no longer crashes. The previous version keeps playing.
-- The number of input and output channels can change on a reload. WASM returned wrong values, and the VM played only the left channel or crashed. A file that starts without input still needs a restart to use the audio input.
+- The number of input and output channels can change on a reload. WASM returned wrong values, and the VM played only the left channel or crashed. The audio device keeps the channels that it was opened with, so a restart is still needed to use the audio input in a file that started without it, or more device channels than at the start (at least stereo for output).
 - WASM: `Control!`, `Probe!` and `Sampler_mono!` that are added or reordered on a reload no longer use the slider, plot or sample of another one.
 
 ## v4.2.0

@@ -128,4 +128,18 @@ mod tests {
         let received = plugin.window.lock().unwrap().take_received();
         assert_eq!(received, [vec![0.1, 0.2, 0.4], vec![0.3]]);
     }
+
+    #[test]
+    fn unused_plot_buffers_are_dropped() {
+        let mut plugin = GuiToolPlugin::headless();
+        plugin.ensure_probe_id("p").unwrap();
+        let wasm = module_of(|next| {
+            next.ensure_probe_id("p").unwrap();
+        });
+        let mut current = plugin.freeze();
+        (0..10).for_each(|_| current = GuiProgram::read_from(&wasm).connect(&plugin.window));
+        drop(current);
+        // That of the last program, and of the one that was playing when it was connected.
+        assert_eq!(plugin.window.lock().unwrap().next_buf_counts(), [2]);
+    }
 }

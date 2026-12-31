@@ -1575,6 +1575,11 @@ fn dsp(){
         assert_eq!(first_sample_after_wasm_hot_swap(stereo, mono), [3.0]);
         assert_eq!(first_sample_after_wasm_hot_swap(mono, with_input), [0.5]);
         assert_eq!(first_sample_after_wasm_hot_swap(with_input, mono), [3.0]);
+        let stereo_input = "fn dsp(x:(float,float)){ (x.1, x.0 + 1.0) }";
+        assert_eq!(
+            first_sample_after_wasm_hot_swap(mono, stereo_input),
+            [0.5, 1.5]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1587,7 +1592,7 @@ fn dsp(){
         assert_eq!(runtime.get_output(1), [3.0]);
         // A file can also get its `dsp` later.
         assert_eq!(
-            first_sample_after_wasm_hot_swap("let x = 1.0", "fn dsp(){ 3.0 }"),
+            first_sample_after_wasm_hot_swap("let x = 1.0", "fn dsp(){ self + 3.0 }"),
             [3.0]
         );
     }
