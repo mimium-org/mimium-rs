@@ -82,6 +82,21 @@ fn hot_swap_runs_past_tasks_at_once() {
     assert_eq!(play_after_hot_swap(&src), [1.0, 2.0, 3.0, 4.0]);
 }
 
+/// Every task schedules the next one at an absolute time, which has passed as well.
+#[wasm_bindgen_test(unsupported = test)]
+fn hot_swap_catches_up_with_past_tasks() {
+    let src = "let x = 0.0
+let t = 1.0
+fn tick(){
+    x = x + 1.0
+    t = t + 2.0
+    tick@(t)
+}
+let _ = tick@(t)
+fn dsp(){ x }";
+    assert_eq!(play_after_hot_swap(src), [1.0, 2.0, 3.0, 4.0]);
+}
+
 /// Tasks of the replaced program refer to closures that do not exist anymore.
 #[wasm_bindgen_test(unsupported = test)]
 fn hot_swap_drops_scheduled_tasks() {

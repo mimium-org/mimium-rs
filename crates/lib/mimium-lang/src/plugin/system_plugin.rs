@@ -171,6 +171,10 @@ pub trait SystemPlugin {
     /// worker is stored by [`WasmDspRuntime`](crate::runtime::wasm::engine::WasmDspRuntime)
     /// and its [`on_sample`](crate::runtime::wasm::WasmSystemPluginAudioWorker::on_sample)
     /// method is called once per sample, before `dsp()`.
+    ///
+    /// A hot swap replaces the workers of all plugins, so [`freeze_for_wasm`](Self::freeze_for_wasm)
+    /// also has to register how to create the next one, with
+    /// [`add_worker_factory`](crate::runtime::wasm::WasmPluginFnMap::add_worker_factory).
     #[cfg(not(target_arch = "wasm32"))]
     fn generate_wasm_audioworker(
         &mut self,

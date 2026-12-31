@@ -1068,3 +1068,27 @@ mimium_export_plugin! {
         ],
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_side_sends_values_to_the_right_plot() {
+        let mut macros = GuiToolPlugin::headless();
+        let mut audio = macros.split_audio_side().unwrap();
+
+        let first = macros.ensure_probe_id("first").unwrap();
+        macros.start_audio_side();
+        audio.probe_intercept_multi(first as f64, &[1.0]);
+        // Probes that a recompilation creates while the audio side is in use.
+        let second = macros.ensure_probe_id("second").unwrap();
+        let third = macros.ensure_probe_id("third").unwrap();
+        macros.register_probe_group(second, vec![second, third]);
+        audio.probe_intercept_multi(second as f64, &[2.0, 3.0]);
+        audio.probe_intercept_multi(first as f64, &[4.0]);
+
+        let received = macros.window.lock().unwrap().take_received();
+        assert_eq!(received, [vec![1.0, 4.0], vec![2.0], vec![3.0]]);
+    }
+}

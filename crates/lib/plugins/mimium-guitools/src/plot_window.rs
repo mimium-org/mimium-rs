@@ -67,6 +67,11 @@ impl PlotApp {
         }
     }
     const HUE_MARGIN: f32 = 1.0 / 8.0 + 0.3;
+    #[cfg(test)]
+    pub(crate) fn take_received(&mut self) -> Vec<Vec<f64>> {
+        self.plot.iter_mut().map(PlotUi::take_received).collect()
+    }
+
     pub fn add_plot(&mut self, label: &str, buf: HeapCons<f64>) {
         let [r, g, b] = egui::ecolor::Hsva::new(self.hue, 0.7, 0.7, 1.0).to_srgb();
         self.hue += Self::HUE_MARGIN;

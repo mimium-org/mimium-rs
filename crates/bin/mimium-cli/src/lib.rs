@@ -1538,6 +1538,12 @@ fn dsp(){
             play_after_wasm_hot_swap(&counter("1.0")),
             [1.0, 2.0, 3.0, 4.0]
         );
+        // Every task schedules the next one at an absolute time, which has passed as well.
+        let absolute_times = "let x = 0.0\nlet t = 1.0\nfn tick(){\n x = x + 1.0\n t = t + 2.0\n tick@(t)\n}\nlet _ = tick@(t)\nfn dsp(){ x }";
+        assert_eq!(
+            play_after_wasm_hot_swap(absolute_times),
+            [1.0, 2.0, 3.0, 4.0]
+        );
         // `now` is 99 in `main`, so that the first task is due at sample 102.
         assert_eq!(
             play_after_wasm_hot_swap(&counter("now + 3.0")),

@@ -4,7 +4,7 @@
 
 ### Fixed bugs
 
-- Reloading a file that uses `@` no longer crashes, on both the VM and WASM. Tasks scheduled by the old program are dropped, and tasks that the global scope of the new program schedules at a time that has already passed run at the next sample.
+- Reloading a file that uses `@` no longer crashes, on both the VM and WASM. Tasks scheduled by the old program are dropped, and tasks that the new program schedules at a time that has already passed run at the next sample.
 - WASM: `now` in the global scope is the current time after a reload. It was 0.
 - VM: `Control!`, `Probe!` and the other GUI macros no longer crash when a file is reloaded while it plays.
 

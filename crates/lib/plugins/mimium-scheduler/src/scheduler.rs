@@ -69,8 +69,8 @@ pub struct SchedulerAudioWorker {
     cur_time: Time,
     tasks: BinaryHeap<Reverse<Task>>,
     receiver: mpsc::Receiver<Task>,
-    /// True from a hot swap until the next sample. `main` of the new program can schedule
-    /// tasks at absolute times that have already passed. They run at the next sample.
+    /// True after a hot swap. The new program can schedule tasks at absolute times that have
+    /// already passed, in `main` or in the tasks that follow. Each runs at the next sample.
     accepts_past: bool,
 }
 
@@ -101,7 +101,6 @@ impl SystemPluginAudioWorker for SchedulerAudioWorker {
             }
             self.tasks.push(Reverse(task));
         }
-        self.accepts_past = false;
         self.set_cur_time(time);
 
         // Execute ready tasks through the RuntimeHandle abstraction.

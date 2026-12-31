@@ -31,8 +31,9 @@ struct SharedState {
     tasks: BinaryHeap<Reverse<Task>>,
     /// Current time (samples). Updated by the driver before draining.
     current_time: u64,
-    /// True until the first sample of a program that replaces a running one. Its `main` can
-    /// schedule tasks at absolute times that have already passed. They run at that sample.
+    /// True for a program that replaces a running one. It can schedule tasks at absolute times
+    /// that have already passed, in `main` or in the tasks that follow. Each runs at the next
+    /// sample.
     accepts_past: bool,
 }
 
@@ -58,9 +59,7 @@ impl WasmSchedulerHandle {
     /// Update the current time. Call this once per sample *before*
     /// [`drain_due_tasks`].
     pub fn set_current_time(&self, time: u64) {
-        let mut state = self.state.lock().unwrap();
-        state.current_time = time;
-        state.accepts_past = false;
+        self.state.lock().unwrap().current_time = time;
     }
 
     /// Drain all tasks whose `when <= now` and return their closure
