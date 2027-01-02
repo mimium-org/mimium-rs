@@ -1,0 +1,10 @@
+// @test {"times":1,"stereo":true,"expected":[106.0, 23.0],"web":true}
+// `_` can be the root of field accesses and tuple projections.
+let param = { attack = 100.0, env = { decay = 3.0, pair = (1.0, 20.0) } }
+let attack = param ||> _.attack
+fn dsp(){
+    let decay = param ||> _.env.decay ||> _ * 2.0
+    let second = param ||> _.env.pair.1
+    let sum = (1.0, 2.0) ||> _.0
+    (attack + decay, second + sum + (param ||> _.env ||> _.pair ||> _.0) * 2.0)
+}

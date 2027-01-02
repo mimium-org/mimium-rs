@@ -157,6 +157,13 @@ fn pipe_and_macro_pipe_mix_left_associatively() {
     assert_with_spec(&res, &spec);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macro_pipe_to_field_access() {
+    let (res, spec) = run_annotated_file_test("placeholder_field_access.mmm").unwrap();
+    assert_with_spec(&res, &spec);
+}
+
 #[wasm_bindgen_test(unsupported = test)]
 #[cfg(not(target_arch = "wasm32"))]
 fn mininotation() {

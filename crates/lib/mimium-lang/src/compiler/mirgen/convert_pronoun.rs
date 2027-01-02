@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::intrinsics;
 use crate::ast::operators::Op;
@@ -421,6 +421,29 @@ fn convert_self(
     }
 }
 
+/// Replaces the `_` at the root of a chain of field accesses and tuple projections,
+/// such as `_.env.attack` or `_.0`. Returns `None` for any other expression.
+fn replace_accessor_root(
+    e_id: ExprNodeId,
+    replacement: ExprNodeId,
+    file_path: &Path,
+) -> Option<ExprNodeId> {
+    let replace_target = |target: ExprNodeId| match target.to_expr() {
+        Expr::Literal(Literal::PlaceHolder) => Some(replacement),
+        _ => replace_accessor_root(target, replacement, file_path),
+    };
+    let loc = Location::new(e_id.to_span().clone(), file_path.to_path_buf());
+    match e_id.to_expr() {
+        Expr::FieldAccess(record, field) => {
+            replace_target(record).map(|record| Expr::FieldAccess(record, field).into_id(loc))
+        }
+        Expr::Proj(tuple, index) => {
+            replace_target(tuple).map(|tuple| Expr::Proj(tuple, index).into_id(loc))
+        }
+        _ => None,
+    }
+}
+
 fn convert_placeholder(e_id: ExprNodeId, file_path: PathBuf) -> ExprNodeId {
     let loc = Location::new(e_id.to_span().clone(), file_path.clone());
     match e_id.to_expr() {
@@ -455,6 +478,15 @@ fn convert_placeholder(e_id: ExprNodeId, file_path: PathBuf) -> ExprNodeId {
             let body = Expr::Bracket(Expr::Apply(fun, new_args).into_id(body_loc.clone()))
                 .into_id(body_loc);
             Expr::Lambda(lambda_args, None, body).into_id(loc.clone())
+        }
+        // `a ||> _.field` needs no intermediate lambda: it is equivalent to `a.field`.
+        // Anywhere else, `_.field` is left as an access to the undefined variable `_`.
+        Expr::BinOp(arg, (Op::PipeMacro, opspan), accessor) => {
+            let arg = convert_placeholder(arg, file_path.clone());
+            replace_accessor_root(accessor, arg, &file_path).unwrap_or_else(|| {
+                let fun = convert_placeholder(accessor, file_path.clone());
+                Expr::BinOp(arg, (Op::PipeMacro, opspan), fun).into_id(loc)
+            })
         }
         _ => convert_recursively_pure(
             e_id,
@@ -812,6 +844,32 @@ mod test {
         )
         .into_id(loc);
         assert_eq!(res, expected);
+    }
+
+    #[test]
+    pub fn test_placeholder_accessor_is_expanded_only_in_macro_pipe() {
+        let loc = Location {
+            span: 0..1,
+            path: PathBuf::from("/"),
+        };
+        let access = |root: Expr| {
+            Expr::FieldAccess(root.into_id(loc.clone()), "attack".to_symbol()).into_id(loc.clone())
+        };
+        let input = Expr::Var("input".to_symbol());
+        let accessor = access(Expr::Literal(Literal::PlaceHolder));
+        let piped = Expr::BinOp(
+            input.clone().into_id(loc.clone()),
+            (Op::PipeMacro, 0..1),
+            accessor,
+        )
+        .into_id(loc.clone());
+
+        let (piped, errs) = convert_pronoun(piped, PathBuf::from("/"));
+        assert!(errs.is_empty());
+        assert_eq!(piped, access(input));
+
+        let (stray, _) = convert_pronoun(accessor, PathBuf::from("/"));
+        assert_eq!(stray, access(Expr::Var("_".to_symbol())));
     }
 
     #[test]
