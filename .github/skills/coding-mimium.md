@@ -20,7 +20,7 @@ mimium has a similar syntax to Rust language but has slightly different specs.
 - Parameter pack can be used for any functions. Function with multiple argument is always equivalent to the single-argument function with corresponding record type. Also unpacking for tuple is available if each type of elements are equal to the records.
 - There are two pipe operators:
   - `a |> f` applies a function: it is equivalent to `f(a)`. The right side is a function, without `_`.
-  - `a ||> f(_, b)` is the macro pipe: it puts `a` in the place of `_`, so it is equivalent to `f(a, b)`. Use it when the function takes more arguments.
+  - `a ||> f(_, b)` is the macro pipe: it puts `a` in the place of `_`, so it is equivalent to `f(a, b)`. It also works as `a ||> _.field` and `a ||> _.0`. Use it when the function takes more arguments.
   - `a |> f(_, b)` is an error, and so is `_` without a pipe, as in `let g = f(_, b)`. Write `|x| f(x, b)` there.
 - Parameters can have default values, as in `fn f(a, b=0.5){...}`. To leave some out, pass a record with the names of the others: `f({a = 1.0})`. `f(1.0)` is a type error. The record can also end with `..`, as in `f({a = 1.0, ..})`, to show that some are left out. When all parameters have default values, `f({..})` uses all of them. `f()` is an error.
 - `let` variables can be assigned again with `x = x + 1.0`. There is no `let mut`.

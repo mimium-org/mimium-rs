@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### New features
+
+- The underscore can be used for accessing fields of records and elements of tuples with the macro pipe, such as `param ||> _.attack` and `pair ||> _.0`.
+
 ## v4.2.0
 
 ### Fixed bugs
