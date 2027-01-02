@@ -397,10 +397,13 @@ fn dsp(input:float){
 "#
     }
 
+    /// Separate for each process, because the test suites of both backends run at the same time
+    /// and the clock is too coarse on some platforms to make the file names unique.
     fn rust_test_tmp_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../tmp")
             .join("rustgen-tests")
+            .join(std::process::id().to_string())
     }
 
     fn render_rust_test_main(
